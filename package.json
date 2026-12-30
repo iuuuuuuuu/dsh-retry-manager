@@ -1,6 +1,6 @@
 {
   "name": "dsh-retry-manager",
-  "version": "0.3.1-local.2",
+  "version": "0.3.1-local.3",
   "description": "DSH 模型请求重试管理：模型默认、对话覆盖与原生重试状态。",
   "type": "module",
   "license": "MIT",
@@ -31,6 +31,7 @@
     "client": {
       "inject": [
         "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-settings"
       ],

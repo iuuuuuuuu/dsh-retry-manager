@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createTestHost, llm, load, requireDsh } from './test-host.mjs';
+import { filterInbox } from '../src/client-sync.cjs';
 import * as plugin from '../lib/index.js';
 import { ERROR_RETENTION_MS, errorSignature, groupId } from '../lib/errors.js';
 
@@ -150,16 +151,41 @@ try {
   assert.deepEqual(fromB.rules, []);
   assert.deepEqual(fromB.views.configured, []);
   assert.deepEqual((await read('?errors=1&session=' + b)).rules, all.rules);
-  const modelRule = await read(session, {...rule, scope:'model', revision:all.revision});
+  const modelRule = await read(session, {...rule, scope:'model', action:'deny', revision:all.revision});
   assert.equal(modelRule.sessionId, a);
   assert.deepEqual((await read(scopeB)).rules.map(rule => rule.scope), ['model']);
-  const globalRule = await read(session, {...rule, scope:'global', revision:modelRule.revision});
+  const globalRule = await read(session, {...rule, scope:'global', action:'allow', confirmRisk:true, revision:modelRule.revision});
   assert.deepEqual((await read(scopeB)).rules.map(rule => rule.scope), ['model', 'global']);
+
+  // All three rules match one signature. The session override hides the model
+  // denial in configured errors, but not in the list of saved rules.
+  const otherRules = (await poll(scopeB, fromB)).data;
+  const originalView = structuredClone(globalRule);
+  const deny = {action:'deny', scope:'model', text:'502 FAILURE'};
+  const keep = {action:'keep', scope:'session'};
+  const deniedRules = filterInbox(globalRule, 'rules', deny);
+  assert.equal(deniedRules.total, 3);
+  assert.equal(deniedRules.filtered, true);
+  assert.deepEqual(deniedRules.items, [modelRule.rules.find(item => item.scope === 'model')]);
+  assert.deepEqual(filterInbox(globalRule, 'rules', {action:'allow', scope:'global'}).items.map(item => item.target), ['*']);
+  assert.deepEqual(filterInbox(globalRule, 'rules', keep).items, all.rules);
+  assert.deepEqual(filterInbox(otherRules, 'rules', keep).items, []);
+  assert.deepEqual(filterInbox(globalRule, 'configured', deny).items, []);
+  assert.deepEqual(filterInbox(globalRule, 'configured', keep).items, all.views.configured);
+  assert.deepEqual(globalRule, originalView);
+  await poll(scopeA, globalRule, 204);
+
   const removed = await read(session, {op:'remove-error-rule', ruleId:all.rules[0].id, revision:globalRule.revision});
   assert.equal(removed.sessionId, a);
   assert.equal(removed.rules.length, 2);
+  assert.deepEqual(filterInbox(removed, 'configured', keep).items, []);
+  const deniedErrors = filterInbox(removed, 'configured', deny);
+  assert.equal(deniedErrors.items.length, 1);
+  assert.equal(deniedErrors.items[0].variants[0].current.ruleId, deniedRules.items[0].id);
+  assert.equal(deniedErrors.items[0].variants[0].current.retryable, false);
   await poll(scopeA, removed, 204);
   console.log('PASS rule writes return the requested display scope, not the mutation target');
+  console.log('PASS saved rule filters respect session isolation and distinguish overrides from effective denials');
 
   const hide = {op:'ignore-error', sessionId:a, errorId:entries[0].groupId, revision:removed.visibilityRevision};
   const hidden = await read(short, hide);

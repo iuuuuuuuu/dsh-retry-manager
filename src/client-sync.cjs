@@ -85,3 +85,43 @@ exports.ruleEditor = (group, rules, sessionId, view) => {
   const key = JSON.stringify([view, group.id, session, saved.session, saved.model, saved.global]);
   return {session, scope, saved, key, canSave:(scope, action) => !!action && saved[scope] !== action};
 };
+
+// Filter the snapshot, not individual rendered pages. A saved deny is different
+// from a keep rule that happened not to retry under the provider policy.
+const actionWords = {deny:'拒绝重试 不重试 deny retry', allow:'允许重试 allow retry', keep:'采用原始策略 保持原规则 keep original policy'};
+const scopeWords = {session:'会话 对话 session',model:'提供商 模型 provider model',global:'全局 global'};
+
+exports.filterInbox = function filterInbox(data, tab, {text='', action='', scope=''} = {}) {
+  const rules = tab === 'rules';
+  const byRule = rules || tab === 'configured';
+  const source = (rules ? data?.rules : data?.views?.[tab]) ?? [];
+  const words = text.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const filtered = words.length > 0 || (byRule && !!(action || scope));
+  if (!filtered) return {items:source, total:source.length, filtered};
+
+  function matches(error, target, kind, level) {
+    if (byRule && ((action && kind !== action) || (scope && level !== scope))) return false;
+    if (!words.length) return true;
+    const fields = [error.code, error.status && 'HTTP '+error.status, error.message, target];
+    if (byRule) fields.push(actionWords[kind], scopeWords[level]);
+    const query = fields.join(' ').toLocaleLowerCase();
+    return words.every(word => query.includes(word));
+  }
+
+  if (rules) {
+    const items = source.filter(rule => matches(rule.error, rule.target, rule.action, rule.scope));
+    return {items, total:source.length, filtered};
+  }
+  const items = [];
+  for (const family of source) {
+    // A family may include both denied and allowed variants. Never match a
+    // keyword in one variant and an action in another, or edit a hidden variant.
+    const variants = family.variants.filter(group => matches(group.error,
+      [group.provider, group.model, group.latest.sessionId].join(' '), group.current.action, group.current.source));
+    if (!variants.length) continue;
+    if (variants.length === family.variants.length) { items.push(family); continue; }
+    items.push({...family, variants, count:variants.reduce((n, v) => n + v.count, 0),
+      lastSeen:Math.max(...variants.map(v=>v.lastSeen)), summaryOnly:variants.every(v => v.summaryOnly)});
+  }
+  return {items, total:source.length, filtered};
+};

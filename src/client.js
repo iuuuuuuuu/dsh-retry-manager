@@ -43,6 +43,9 @@ const CSS = `
 .drm-session-body .drm-options{margin:8px 0 12px}.drm-session-body .drm-actionbar{margin-top:16px}.drm-panel .drm-field .drm-select{width:100%}.drm-add .drm-select-trigger{min-width:0}
 .drm-panel .drm-nav-count{margin-inline-start:5px;font-variant-numeric:tabular-nums}.drm-panel .drm-add{margin-bottom:12px}.drm-panel .drm-caption{font-size:12px;font-weight:500;color:var(--dsw-alias-label-secondary)}
 .drm-panel .drm-settings-heading{margin:0}.drm-panel .drm-model-list{max-height:320px;overflow:auto;overscroll-behavior:contain}.drm-panel .drm-row>.drm-model{flex:1}.drm-panel [hidden]{display:none!important}
+.drm-filters{display:grid;gap:8px;margin:12px 0}.drm-filter-line{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.drm-filter-line>.drm-options{flex:1 1 320px;gap:6px}.drm-panel .drm-filters button{font-size:12px;min-height:32px;padding:4px 10px}
+.drm-filters .drm-setting-line{font-variant-numeric:tabular-nums}.drm-filters .drm-setting-line button{background:transparent}
 @container(max-width:590px){.drm-add{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.drm-error-actions{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.drm-rule{flex-wrap:wrap}}
 @container(max-width:390px){.drm-add,.drm-error-actions{grid-template-columns:minmax(0,1fr)}.drm-panel .drm-nav{gap:10px}.drm-panel .drm-options button{padding-inline:9px}.drm-rule .drm-select{width:100%}}
 @media(prefers-reduced-motion:reduce){.drm-select-chevron,.drm-select-trigger{transition:none}}
@@ -353,7 +356,7 @@ function ModelRules({models, busy, save, visible}) {
         onChange:maxRetries=>save({op:'model',provider:rule.provider,model:rule.model,maxRetries})})))));
 }
 
-function SettingsCard() {
+function SettingsCard({t}) {
   const [tab, setTab] = useState('defaults');
   const {data, error, busy, save, saved, refresh} = useData();
   const [modelsSeen,setModelsSeen] = useState(false);
@@ -374,10 +377,10 @@ function SettingsCard() {
     data && modelsSeen && h('div',{hidden:tab!=='models'},
       h('div',{className:'drm-feedback',role:'status'},busy?'正在保存…':saved.model),
       h(ModelRules,{models:data.models,busy,save,visible:tab==='models'})),
-    tab==='errors' && h(ErrorInbox),
+    tab==='errors' && h(ErrorInbox,{t}),
     h('p',{className:'drm-foot'},'仅重试失败的模型步骤，不重复执行工具。每次请求可能产生费用，已开始的重试沿用原设置。'));
 }
-const ERROR_ACTION = {keep:'采用原始策略', allow:'允许重试', deny:'不重试'};
+const ERROR_ACTION = {keep:'采用原始策略', allow:'允许重试', deny:'拒绝重试'};
 const ERROR_SCOPE = {session:'当前会话', model:'当前提供商／模型', global:'全局'};
 const ERROR_OUTCOME = {observed:'已观察', scheduled:'已安排重试', retrying:'已发起下一次请求', terminal:'本轮终止'};
 function ErrorRuleEditor({group, editor, sessionId, busy, onSave, onConfirm}) {
@@ -433,10 +436,75 @@ function ErrorFamilyCard({family,sessionId,busy,onSave,onConfirm,view,rules}) {
       h('ol',null,...group.occurrences.map(entry=>h('li',{key:entry.id},new Date(entry.time).toLocaleString()+' · '+entry.sessionId+' · 第 '+entry.turn+' 轮 / 第 '+entry.step+' 步 · 事件 #'+entry.seq+' · '+ERROR_OUTCOME[entry.outcome],
         entry.decision?h('div',{className:'drm-muted'},'发生时：'+ERROR_ACTION[entry.decision.action]+' · '+(entry.decision.retryable?'策略允许重试':'策略不重试')):null)))));
 }
-function ErrorInbox({sessionId}) {
+const FILTER_NS = 'retry-manager.filters';
+const FILTER_TEXT = {
+  zh: {
+    action: "处理方式",
+    scope: "作用范围",
+    allActions: "全部方式",
+    allScopes: "全部范围",
+    deny: "拒绝重试",
+    allow: "允许重试",
+    keep: "采用原始策略",
+    session: "会话",
+    model: "模型",
+    global: "全局",
+    clear: "清空筛选",
+    rulesCount: "匹配 {count} / {total} 条规则",
+    groupsCount: "匹配 {count} / {total} 组错误",
+    none: "没有符合条件的记录，请调整或清空筛选。",
+    ruleSearch: "搜索错误码、状态码、错误内容或规则目标",
+    errorSearch: "搜索错误、状态码、提供商或模型",
+    configuredHint: "按每种错误最近一次出现时所在会话的当前规则筛选。要查全部已保存规则，请切换到“自定义规则”。",
+    sessionHint: "按本会话中每个具体错误当前命中的规则筛选。",
+    ruleScopeHint: "这里只显示本对话的会话规则，以及全部模型和全局规则。撤销模型或全局规则也会影响其他对话。",
+    removeRule: "撤销{scope}规则",
+    removed: "规则已撤销，当前结果已按剩余规则更新。",
+    allTargets: "所有会话和模型",
+  },
+  en: {
+    action: "Action",
+    scope: "Scope",
+    allActions: "All actions",
+    allScopes: "All scopes",
+    deny: "Deny retry",
+    allow: "Allow retry",
+    keep: "Original policy",
+    session: "Session",
+    model: "Model",
+    global: "Global",
+    clear: "Clear filters",
+    rulesCount: "{count} of {total} rules",
+    groupsCount: "{count} of {total} error groups",
+    none: "No matches. Change or clear the filters.",
+    ruleSearch: "Search error, status, message or rule target",
+    errorSearch: "Search error, status, provider or model",
+    configuredHint: "Uses the current rule for the last session of each specific error. See 自定义规则 for all saved rules.",
+    sessionHint: "Uses the current rule for each specific error in this session.",
+    ruleScopeHint: "Session rules are limited to this conversation. Removing a model or global rule also affects other conversations.",
+    removeRule: "Remove {scope} rule",
+    removed: "Rule removed. The remaining rules now determine what applies.",
+    allTargets: "All sessions and models",
+  },
+};
+const EMPTY_FILTER = {text:'',action:'',scope:''};
+function RuleFilters({t, filter, update, count, total, filtered, rules}) {
+  const buttons = (key, choices) => h('div',{className:'drm-filter-line'},
+    h('span',{className:'drm-caption'}, t(key)),
+    h(Choices,{label:t(key),value:filter[key],onChange:value=>update({[key]:value}),
+      choices:choices.map(value=>[value,t(value || (key==='action'?'allActions':'allScopes'))])}));
+  return h('div',{className:'drm-filters','data-testid':'retry-rule-filters'},
+    buttons('action',['','deny','allow','keep']),
+    buttons('scope',['','session','model','global']),
+    h('div',{className:'drm-setting-line'},
+      h('span',{className:'drm-caption',role:'status'},t(rules?'rulesCount':'groupsCount',{count,total})),
+      h('button',{type:'button',disabled:!filtered,onClick:()=>update(EMPTY_FILTER)},t('clear'))));
+}
+
+function ErrorInbox({sessionId, t}) {
   const query = '?compact=1&errors=1'+(sessionId?'&session='+encodeURIComponent(sessionId):'');
   const {data,readError,busy,submit,refresh} = useRetryView(query, 5000, sessionId, 'inbox');
-  const [error,setError]=useState(''),[filter,setFilter]=useState(''),[tab,setTab]=useState('pending');
+  const [error,setError]=useState(''),[filters,setFilters]=useState({}),[tab,setTab]=useState('pending');
   const [confirmation,setConfirmation]=useState(null),[notice,setNotice]=useState(''),[page,setPage]=useState(0);
   const [confirmationError,setConfirmationError]=useState('');
   const listRef=useRef(null);
@@ -448,7 +516,7 @@ function ErrorInbox({sessionId}) {
       await submit(input.op==='sync-errors' ? input : {...input,revision});
       setNotice(input.op==='ignore-error'?'已移入“已忽略”，后续此类错误也会收起；重试规则未改变。'
         :input.op==='restore-error'?'已取消忽略，未配置的保留期内记录会回到待配置；已配置规则不变。'
-        :input.op==='sync-errors'?'已读取本会话最近的错误；未恢复运行。':input.op==='remove-error-rule'?'已撤销规则，未忽略的记录会回到待配置。':'已保存规则，可在“已配置”或“自定义规则”查看；未重跑已结束轮次。');
+        :input.op==='sync-errors'?'已读取本会话最近的错误；未恢复运行。':input.op==='remove-error-rule'?t('removed'):'已保存规则，可在“已配置”或“自定义规则”查看；未重跑已结束轮次。');
       setConfirmation(null);return true;
     }
     catch(e){
@@ -457,22 +525,14 @@ function ErrorInbox({sessionId}) {
       return false;
     }
   };
-  const items = useMemo(() => {
-    const words=filter.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-    const matching = text => {
-      const lower=text.toLocaleLowerCase();
-      return words.every(word=>lower.includes(word));
-    };
-    if (tab==='rules') {
-      const rules=data?.rules??[];
-      return words.length ? rules.filter(rule=>matching(rule.error.message+' '+rule.error.code+' '+rule.target)) : rules;
-    }
-    const families=data?.views[tab]??[];
-    if (!words.length) return families;
-    return families.map(family=>({...family,variants:family.variants.filter(group=>
-      matching([group.provider, group.model, group.error.code, group.error.status, group.error.message].join(' ')))}))
-      .filter(family=>family.variants.length);
-  }, [data, filter, tab]);
+  const filter = filters[tab] ?? EMPTY_FILTER;
+  const ruleTab = tab==='rules' || tab==='configured';
+  const {items, total:available, filtered} = useMemo(()=>sync.filterInbox(data,tab,filter), [data,tab,filter]);
+  const searchLabel = t(tab==='rules' ? 'ruleSearch' : 'errorSearch');
+  function updateFilter(patch) {
+    setFilters(prev=>({...prev,[tab]:{...EMPTY_FILTER,...prev[tab],...patch}}));
+    changePage(0);
+  }
   const total=items.length,lastPage=Math.max(0,Math.ceil(total/INBOX_PAGE_SIZE)-1),currentPage=Math.min(page,lastPage);
   const changePage=next=>{setPage(next);if(listRef.current)listRef.current.scrollTop=0;};
   useEffect(()=>{if(page!==currentPage)setPage(currentPage);},[page,currentPage]);
@@ -481,19 +541,25 @@ function ErrorInbox({sessionId}) {
     h('div',{className:'drm-error-tabs'},...Object.entries({pending:'待配置',configured:'已配置',ignored:'已忽略',rules:'自定义规则'}).map(([key,label])=>
       h('button',{type:'button',key,'aria-label':label,'aria-pressed':tab===key,onClick:()=>{setTab(key);changePage(0);}},label+' · '+(key==='rules'?(data?.rules.length??0):(data?.views?.[key]?.length??0))))),
     h(ErrorText,{text:error||readError||data?.collectionError}),
-    h('div',{className:'drm-error-toolbar'},h('input',{'aria-label':'筛选错误',value:filter,placeholder:'筛选错误、提供商或模型',onChange:e=>{setFilter(e.target.value);changePage(0);}}),
+    h('div',{className:'drm-error-toolbar'},h('input',{type:'search','aria-label':searchLabel,placeholder:searchLabel,
+      value:filter.text,onChange:e=>updateFilter({text:e.target.value})}),
       sessionId?h('button',{type:'button',disabled:busy,onClick:()=>save({op:'sync-errors',sessionId})},'读取本会话已有错误'):null,
       h('button',{type:'button',disabled:busy,onClick:()=>{setError('');refresh();}},'刷新错误')),
     busy || notice ? h('p',{className:'drm-muted',role:'status'},busy?'正在处理…':notice):null,
     !data?(readError ? null : h('p',{role:'status'},'正在读取错误…')):h(React.Fragment,null,
-      tab==='rules'?h('p',{className:'drm-muted'},'优先级：会话 ＞ 提供商／模型 ＞ 全局。采用原始策略会屏蔽更宽范围的自定义规则；撤销后恢复继承。'):null,
+      ruleTab && h(RuleFilters,{t,filter,update:updateFilter,count:total,total:available,filtered,rules:tab==='rules'}),
+      tab==='configured' && h('p',{className:'drm-help'},t(sessionId?'sessionHint':'configuredHint')),
+      tab==='rules' && sessionId && h('p',{className:'drm-help'},t('ruleScopeHint')),
+      tab==='rules'?h('p',{className:'drm-help'},'优先级：会话 ＞ 提供商／模型 ＞ 全局。采用原始策略会屏蔽更宽范围的自定义规则；撤销后恢复继承。'):null,
       total>INBOX_PAGE_SIZE && h(InboxPages,{page:currentPage,total,onChange:changePage,busy}),
       h('div',{ref:listRef,className:'drm-inbox-list','data-testid':tab==='rules'?'retry-error-rules':'retry-error-families'},
-        !total?h('p',{className:'drm-empty'},filter?'没有匹配项。':tab==='rules'?'没有自定义错误规则，全部沿用现有规则。':tab==='configured'?'尚无已配置的错误。':tab==='ignored'?'没有已忽略的错误。':'没有待配置的错误，已配置和已忽略的内容可切换标签查看。'):null,
+        !total?h('p',{className:'drm-empty'},filtered?t('none'):tab==='rules'?'没有自定义错误规则，全部沿用现有规则。':tab==='configured'?'尚无已配置的错误。':tab==='ignored'?'没有已忽略的错误。':'没有待配置的错误，已配置和已忽略的内容可切换标签查看。'):null,
         ...items.slice(currentPage*INBOX_PAGE_SIZE,(currentPage+1)*INBOX_PAGE_SIZE).map(item=>tab==='rules'
           ?h('div',{className:'drm-rule-list',key:item.id},
-            h('div',null,h('strong',null,ERROR_ACTION[item.action]+' · '+ERROR_SCOPE[item.scope]),h('small',{className:'drm-muted'},item.target),h('pre',{className:'drm-error-message'},item.error.code+' · '+item.error.message)),
-            h('button',{type:'button',disabled:busy,onClick:()=>save({op:'remove-error-rule',ruleId:item.id})},'撤销规则'))
+            h('div',null,h('strong',null,t(item.action)+' · '+t(item.scope)),
+              h('small',{className:'drm-muted'},item.scope==='global'?t('allTargets'):item.target),
+              h('pre',{className:'drm-error-message'},item.error.code+(item.error.status?' · HTTP '+item.error.status:'')+' · '+item.error.message)),
+            h('button',{type:'button',disabled:busy,onClick:()=>save({op:'remove-error-rule',ruleId:item.id})},t('removeRule',{scope:t(item.scope)})))
           :h(ErrorFamilyCard,{key:tab+item.familyKey,family:item,rules:data.rules,sessionId,busy,onSave:save,onConfirm:choice=>{setConfirmationError('');setConfirmation({...choice,input:{...choice.input,revision:data.revision}});},view:tab})))),
     h('p',{className:'drm-foot'},'规则只匹配选中的具体错误。记录最多保留 30 天、1000 次。忽略不会改变重试策略，每类仅保留最近一条脱敏摘要，最多 500 类。'),
     h(Modal,{open:!!confirmation,onClose:()=>{if(!busy)setConfirmation(null);},title:'确认放行错误重试',closeLabel:'取消放行',className:'drm-confirm'},
@@ -527,13 +593,13 @@ function RetryProgress({active,busy,onCancel}) {
     h('p',{className:'drm-help'},'取消将停止本轮，保留排队消息。'));
 }
 
-function SessionControl({sessionId, useSession, useProjection}) {
+function SessionControl({sessionId, useSession, useProjection, t}) {
   const running = useSession(state=>state.running);
   const opened = useSession(state=>state.openState === 'open');
   const route = useProjection('modelSelection', state=>JSON.stringify([opened, state?.next?.provider, state?.next?.model]));
-  return h(SessionPanel,{key:sessionId,sessionId,running,route});
+  return h(SessionPanel,{key:sessionId,sessionId,running,route,t});
 }
-function SessionPanel({sessionId, running, route}) {
+function SessionPanel({sessionId, running, route, t}) {
   const [panel, setPanel] = useState('');
   const {data,error,busy,save,saved,refresh} = useData(sessionId,running,route);
   const session = data?.session;
@@ -565,7 +631,7 @@ function SessionPanel({sessionId, running, route}) {
             h('span',{className:'drm-feedback',role:'status'},busy?'正在保存…':saved.session || saved.cancel),
             h('button',{type:'button',onClick:()=>setPanel('errors')},'错误收件箱与规则'))))),
     panel==='errors' && h(Modal,{open:true,onClose:close,title:'本会话错误收件箱',closeLabel:'关闭错误收件箱',className:'drm-inbox-modal',contentClassName:'drm-inbox-content'},
-      h('div',{className:'drm-panel'},h('button',{type:'button',onClick:openSettings},'← 返回重试设置'),h(ErrorInbox,{sessionId}))));
+      h('div',{className:'drm-panel'},h('button',{type:'button',onClick:openSettings},'← 返回重试设置'),h(ErrorInbox,{sessionId,t}))));
 }
 
 function RetryIcon({size}) {
@@ -573,7 +639,8 @@ function RetryIcon({size}) {
     h('path',{d:'M20 9a8.5 8.5 0 1 0 .4 5M20 3v6h-6M12 7v5l3 2'}));
 }
 function apply(ctx) {
-  ctx.slots.inject('settings.section',()=>ctx.slots.register({name:'settings.section',id:'dsh-retry-manager',order:45,label:()=> '请求重试'},SettingsCard));
+  ctx.effect(()=>ctx.locale.register(FILTER_NS, FILTER_TEXT), 'retry-manager: rule filters');
+  ctx.slots.inject('settings.section',()=>ctx.slots.register({name:'settings.section',id:'dsh-retry-manager',order:45,locale:FILTER_NS,label:()=> '请求重试'},SettingsCard));
   ctx.slots.inject('settings.section.icon',()=>ctx.slots.register({name:'settings.section.icon',id:'dsh-retry-manager'},RetryIcon));
-  ctx.slots.inject('conversation.session.header.utilities',()=>ctx.slots.register({name:'conversation.session.header.utilities',id:'dsh-retry-manager',order:25},SessionControl));
+  ctx.slots.inject('conversation.session.header.utilities',()=>ctx.slots.register({name:'conversation.session.header.utilities',id:'dsh-retry-manager',order:25,locale:FILTER_NS},SessionControl));
 }

@@ -10,6 +10,6 @@ const source = [
   'return exports; })();',
   await readFile(new URL('src/client.js', root), 'utf8'),
 ].join('\n');
-const script = 'window.__ModuleLoader__.load({id:"dsh-retry-manager",factory:function(require){\n"use strict";\n' + source + '\nreturn {name:"dsh-retry-manager",inject:["slots","connection"],apply};\n}});\n';
+const script = 'window.__ModuleLoader__.load({id:"dsh-retry-manager",factory:function(require){\n"use strict";\n' + source + '\nreturn {name:"dsh-retry-manager",inject:["slots","connection","locale"],apply};\n}});\n';
 await writeFile(new URL('lib/client.js', root), script);
 console.log('Built host modules and DSH client module.');

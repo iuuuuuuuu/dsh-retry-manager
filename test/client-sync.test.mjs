@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { watch, sessionInterval, sameSession, modelDraft, ruleEditor } from '../src/client-sync.cjs';
+import { watch, sessionInterval, sameSession, modelDraft, ruleEditor, filterInbox } from '../src/client-sync.cjs';
 import { errorSignature, groupId, partitionErrorEntries, groupErrors } from '../src/errors.js';
 import { ruleTarget } from '../src/rules.js';
 
@@ -166,4 +166,63 @@ test('existing exact rules load by scope, and cannot be submitted unchanged', ()
   assert.notEqual(editor.key,ruleEditor(group,rules,'s','configured').key);
   const other = {...group, error:errorSignature({code:'SERVER',message:'not the same error'})};
   assert.deepEqual(ruleEditor(other,rules,'s','pending').saved,{});
+});
+
+test('stored rules combine action, scope, HTTP status and target before pagination', () => {
+  const rules = Array.from({length:12}, (_, i) => ({id:String(i), action:i%2 ? 'deny' : 'allow',
+    scope:'model',target:ruleTarget('model','s','Blue','route-'+i),
+    error:errorSignature({code:'SERVER',status:502,message:'Unavailable'})}));
+  rules.push({...rules[1],id:'global',scope:'global',target:'*'});
+  rules.push({...rules[1],id:'session',scope:'session',target:'chat-a',action:'keep'});
+  const data = {rules}, copy = structuredClone(data);
+  const result = filterInbox(data,'rules',{action:'deny',scope:'model',text:'  BLUE   HTTP 502  '});
+  assert.equal(result.total,14);
+  assert.equal(result.filtered,true);
+  assert.deepEqual(result.items.map(r=>r.id),['1','3','5','7','9','11']);
+  assert.equal(filterInbox(data,'rules',{text:'拒绝重试 route-11'}).items[0].id,'11');
+  assert.equal(filterInbox(data,'rules',{text:'不重试 全局'}).items[0].id,'global');
+  assert.equal(filterInbox(data,'rules',{text:'chat-A 原始策略'}).items[0].id,'session');
+  assert.equal(filterInbox(data,'rules',{text:'拒绝重试',scope:'session'}).items.length,0);
+  assert.equal(filterInbox(data,'rules',{action:'allow',scope:'global'}).items.length,0);
+  const reset = filterInbox(data,'rules',{text:'  ',action:'',scope:''});
+  assert.equal(reset.filtered,false); assert.equal(reset.items,rules);
+  assert.deepEqual(data,copy);
+});
+
+test('configured groups match one exact variant, not the combined family or retry outcome', () => {
+  function variant(action,source,count,lastSeen,message) {
+    return {id:message,provider:'blue',model:'m',latest:{sessionId:'chat-A'},count,lastSeen,
+      error:errorSignature({code:'SERVER',status:502,message}),
+      current:{action,source,retryable:action==='allow'}};
+  }
+  const allow=variant('allow','global',4,300,'upstream'), deny=variant('deny','session',2,200,'gateway');
+  const keep=variant('keep','model',3,100,'temporary');
+  const configured = [{familyKey:'server',count:9,lastSeen:300,variants:[allow,deny,keep]}];
+  const data = {views:{configured}}, copy=structuredClone(data);
+  const filtered = filterInbox(data,'configured',{action:'deny',scope:'session',text:'SERVER 502 gateway'});
+  assert.equal(filtered.total,1);
+  assert.deepEqual(filtered.items[0].variants,[deny]);
+  assert.equal(filtered.items[0].count,2);
+  assert.equal(filtered.items[0].lastSeen,200);
+  assert.equal(filterInbox(data,'configured',{action:'deny',text:'upstream'}).items.length,0);
+  assert.equal(filterInbox(data,'configured',{action:'deny',scope:'model'}).items.length,0);
+  assert.deepEqual(filterInbox(data,'configured',{action:'keep'}).items[0].variants,[keep]);
+  assert.deepEqual(filterInbox(data,'configured',{scope:'global',text:'blue CHAT-a'}).items[0].variants,[allow]);
+  assert.deepEqual(data,copy);
+});
+
+test('ignored summaries remain discoverable; rule-only filters do not hide pending errors', () => {
+  const error = errorSignature({code:'AUTH',status:401,message:'token expired'});
+  const sample = {id:'v',count:0,lastSeen:200,summaryOnly:true,error,latest:{sessionId:'s'},
+    current:{action:'deny',source:'model'},provider:'one',model:'two'};
+  const pending = {...sample,id:'p',summaryOnly:false,count:2,current:{action:'keep',source:'original'}};
+  const family = {familyKey:'auth',count:2,lastSeen:200,variants:[pending,sample]};
+  const data = {views:{pending:[{...family,variants:[pending]}],ignored:[family],configured:[family]}};
+  const summary = filterInbox(data,'configured',{action:'deny'}).items[0];
+  assert.equal(summary.summaryOnly,true); assert.equal(summary.count,0);
+  assert.equal(filterInbox(data,'pending',{action:'deny',scope:'model'}).items,data.views.pending);
+  assert.equal(filterInbox(data,'ignored',{text:'expired 401'}).items[0],family);
+  assert.equal(filterInbox(data,'ignored',{text:'missing'}).items.length,0);
+  assert.deepEqual(filterInbox(null,'rules'),{items:[],total:0,filtered:false});
+  assert.deepEqual(filterInbox(null,'configured',{action:'deny'}),{items:[],total:0,filtered:true});
 });

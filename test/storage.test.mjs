@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,readFile,writeFile,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,readFile,writeFile,rename,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {storageLocation} from '../src/storage.js';
+import {createFileReader,storageLocation} from '../src/storage.js';
 import {createStore} from '../src/state.js';
 import {createInbox,errorSignature,errorFamilyKey,groupId} from '../src/errors.js';
 const root=()=>mkdtemp(join(process.env.DSH_TEST_ROOT||tmpdir(),'retry-storage-'));
@@ -47,4 +47,44 @@ test('two real Node writers cannot both commit the same on-disk revision',async(
  const loser=results[0].kind==='conflict'?a:b;const next=once(loser.c,'message');loser.c.send({revision:1,key:loser===a?'alpha':'beta',value:loser===a?17:73});assert.equal((await next)[0].kind,'saved');assert.deepEqual((await createStore(file)).snapshot().models,{alpha:17,beta:73});
  for(const x of [a,b]){const exited=once(x.c,'exit');x.c.send('stop');assert.equal((await exited)[0],0);assert.equal(x.error(),'');}
  }finally{for(const c of children)if(c.exitCode===null&&c.signalCode===null)c.kill();await rm(dir,{recursive:true,force:true});}
+});
+
+test('read cache invalidates on an atomic replacement, a corrupt file and a missing file',async()=>{
+  const dir=await root();
+  try {
+    const file=join(dir,'state.json'), next=join(dir,'new.json');
+    let parses=0;
+    const read=createFileReader(file,{parse(data){parses++;return data;}},'重试配置',()=>({}));
+    assert.equal((await read(true)).persisted,false);
+    await writeFile(file,JSON.stringify({n:1}));
+    assert.equal((await read(true)).state.n,1);
+    assert.equal((await read(false)).state.n,1);
+    assert.equal(parses,1);
+    await read(false,true);
+    assert.equal(parses,2);
+    await writeFile(next,JSON.stringify({n:2}));
+    await rename(next,file);
+    assert.equal((await read(false)).state.n,2);
+    await writeFile(file,'bad');
+    await assert.rejects(read(false),/读取失败/);
+    await rm(file);
+    await assert.rejects(read(false),/读取失败/);
+  } finally {await rm(dir,{recursive:true,force:true});}
+});
+
+test('session policy snapshot excludes unrelated sessions and models without losing zero overrides',async()=>{
+  const dir=await root();
+  try {
+    const file=join(dir,'state.json');
+    await writeFile(file,JSON.stringify(oldState));
+    const store=await createStore(file);
+    const row=store.policySnapshot('retained','p','m');
+    assert.equal(row.revision,store.revision());
+    assert.equal(row.sessions.retained,0);
+    assert.equal(row.models['["p","m"]'],72);
+    assert.deepEqual(store.policySnapshot('other','p','x').models,{});
+    assert.deepEqual(store.policySnapshot('other','p','x').sessions,{});
+    row.sessions.retained=10;
+    assert.equal(store.policySnapshot('retained','p','m').sessions.retained,0);
+  } finally {await rm(dir,{recursive:true,force:true});}
 });

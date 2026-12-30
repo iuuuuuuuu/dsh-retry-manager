@@ -3,7 +3,7 @@ import writeFileAtomic from 'write-file-atomic';
 import redact from 'fast-redact';
 import { z } from 'zod';
 import { errorSignatureSchema, matchedRule } from './rules.js';
-import {initializeStore,readStoreFile,withStorageLock} from './storage.js';
+import {initializeStore,createFileReader,withStorageLock} from './storage.js';
 
 export const MAX_ERROR_EVENTS = 1000;
 export const ERROR_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -59,34 +59,80 @@ const schema = z.object({version:z.literal(1), revision:z.number().int().nonnega
   visibilityRevision:z.number().int().nonnegative().default(0),
   entries:z.array(entrySchema).max(MAX_ERROR_EVENTS), ignored:z.array(ignoredSchema).max(MAX_IGNORED_FAMILIES).default([])}).strict();
 const emptyInbox=()=>({version:1,revision:0,visibilityRevision:0,entries:[],ignored:[]});
+
+// A passive replay can report several outcomes for the same attempt. Fold
+// them in order before doing one retention pass and one atomic file write.
+function mergeRecords(next, inputs) {
+  const cutoff = Date.now() - ERROR_RETENTION_MS;
+  const records = new Map(next.entries.map(entry => [entry.id, entry]));
+  const ignored = new Map(next.ignored.map(item => [item.key, item]));
+  let changed = false, summaryChanged = false;
+  for (const input of inputs) {
+    if (input.time < cutoff) continue;
+    const item = ignored.size ? ignored.get(errorFamilyKey(input.provider, input.model, input.error)) : undefined;
+    // An ignored sample can outlive its original entry after the history cap.
+    const previous = records.get(input.id) ?? (item?.sample.id === input.id ? item.sample : undefined);
+    const entry = previous ? {
+      ...previous, ...input, boundary:previous.boundary || input.boundary,
+      outcome:outcomeRank[input.outcome] < outcomeRank[previous.outcome] ? previous.outcome : input.outcome,
+      decision:input.decision ?? previous.decision
+    } : input;
+    if (previous && JSON.stringify(previous) === JSON.stringify(entry)) continue;
+    records.set(entry.id, entry);
+    changed = true;
+    if (item && (entry.time > item.sample.time ||
+        (entry.time === item.sample.time && (entry.seq > item.sample.seq || item.sample.id === entry.id)))) {
+      item.sample = entry;
+      summaryChanged = true;
+    }
+  }
+  if (!changed) return false;
+  const entries = [...records.values()].filter(entry => entry.time >= cutoff)
+    .sort((a,b) => b.time - a.time || b.seq - a.seq).slice(0, MAX_ERROR_EVENTS);
+  // Replaying older events outside the cap must not invalidate every open view.
+  if (!summaryChanged && entries.length === next.entries.length && entries.every((entry,i) => entry === next.entries[i])) return false;
+  next.entries = entries;
+  return true;
+}
+
 export async function createInbox(file,{legacyFile}={}) {
-  let loaded=await initializeStore(file,legacyFile,schema,'错误收件箱',emptyInbox);
+  const loaded=await initializeStore(file,legacyFile,schema,'错误收件箱',emptyInbox);
+  const read=createFileReader(file,schema,'错误收件箱',emptyInbox);
   let state=loaded.state,persisted=loaded.persisted,queue=Promise.resolve();
-  async function reload() {
-    loaded=await readStoreFile(file,schema,'错误收件箱',emptyInbox,!persisted);
+  async function reload(force=false) {
+    const loaded=await read(!persisted,force);
     state=loaded.state;persisted=loaded.persisted;
   }
   function enqueue(operation) {
     const pending=queue.then(operation);queue=pending.catch(()=>{});return pending;
   }
-  function transact(change) {
-    return enqueue(()=>withStorageLock(file,async()=>{
-      await reload();const next=structuredClone(state);
+  function commit(change) {
+    return withStorageLock(file,async()=>{
+      await reload(true);
+      const next=structuredClone(state);
       if(change(next)===false)return;
       next.revision+=1;const parsed=schema.parse(next);
       await writeFileAtomic(file,JSON.stringify(parsed,null,2)+'\n',{mode:0o600});
       state=parsed;persisted=true;
-    }));
+    });
   }
-  const prune=()=>transact(next=>{
-    const entries=next.entries.filter(entry=>entry.time>=Date.now()-ERROR_RETENTION_MS);
-    if(entries.length===next.entries.length)return false;
-    next.entries=entries;
-  });
-  await prune();
+  const transact=change=>enqueue(()=>commit(change));
+  function pruneExpired() {
+    const cutoff=Date.now()-ERROR_RETENTION_MS;
+    if(!state.entries.some(entry=>entry.time<cutoff))return;
+    // A concurrent writer may have pruned or appended while we waited.
+    return commit(next=>{
+      const entries=next.entries.filter(entry=>entry.time>=cutoff);
+      if(entries.length===next.entries.length)return false;
+      next.entries=entries;
+    });
+  }
+  await pruneExpired();
+  const recordMany=inputs=>inputs.length ? transact(next=>mergeRecords(next,inputs)) : Promise.resolve();
   return {
-    prune,
-    refresh:()=>enqueue(reload),
+    prune:()=>enqueue(async()=>{await reload();await pruneExpired();}),
+    revision:()=>state.revision,
+    refresh:()=>enqueue(()=>reload()),
     setIgnored(expectedRevision,key,sample) {
       return transact(next=>{
         if(expectedRevision!==next.visibilityRevision){const e=new Error('收件箱显示设置已被其他窗口修改，请刷新后重试');e.status=409;throw e;}
@@ -102,23 +148,12 @@ export async function createInbox(file,{legacyFile}={}) {
         next.visibilityRevision+=1;
       });
     },
-    snapshot:()=>({...structuredClone(state),entries:structuredClone(state.entries.filter(entry=>entry.time>=Date.now()-ERROR_RETENTION_MS))}),
-    record(input) {
-      return transact(next=>{
-        if(input.time<Date.now()-ERROR_RETENTION_MS)return false;
-        const index=next.entries.findIndex(entry=>entry.id===input.id);
-        if(index>=0){
-          const previous=next.entries[index];
-          next.entries[index]={...previous,...input,boundary:previous.boundary||input.boundary,
-            outcome:outcomeRank[input.outcome]<outcomeRank[previous.outcome]?previous.outcome:input.outcome,decision:input.decision??previous.decision};
-          if(JSON.stringify(previous)===JSON.stringify(next.entries[index]))return false;
-        }else next.entries.push(input);
-        const recorded=next.entries.find(entry=>entry.id===input.id);
-        const ignored=next.ignored.find(item=>item.key===errorFamilyKey(recorded.provider,recorded.model,recorded.error));
-        if(ignored&&recorded.time>=ignored.sample.time)ignored.sample=structuredClone(recorded);
-        next.entries=next.entries.filter(entry=>entry.time>=Date.now()-ERROR_RETENTION_MS).sort((a,b)=>b.time-a.time||b.seq-a.seq).slice(0,MAX_ERROR_EVENTS);
-      });
+    snapshot() {
+      const cutoff = Date.now() - ERROR_RETENTION_MS;
+      return structuredClone({...state,entries:state.entries.filter(entry=>entry.time>=cutoff)});
     },
+    record:input=>recordMany([input]),
+    recordMany,
     drain:()=>queue
   };
 }
@@ -142,8 +177,12 @@ export function partitionErrorEntries(entries, rules, ignored) {
 }
 // Display-only families never replace the exact fingerprints used by saved rules.
 export function groupErrorFamilies(entries, sessionId) {
+  return groupFamiliesFromGroups(groupErrors(entries, sessionId));
+}
+
+export function groupFamiliesFromGroups(groups) {
   const families = new Map();
-  for (const group of groupErrors(entries, sessionId)) {
+  for (const group of groups) {
     const familyKey = errorFamilyKey(group.provider,group.model,group.error);
     let family = families.get(familyKey);
     if (!family) {

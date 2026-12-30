@@ -1,4 +1,4 @@
-import {readFile,mkdir} from 'node:fs/promises';
+import {readFile,mkdir,stat} from 'node:fs/promises';
 import {dirname,join,resolve} from 'node:path';
 import {homedir} from 'node:os';
 import lockfile from 'proper-lockfile';
@@ -27,6 +27,29 @@ export async function readStoreFile(file,schema,label,empty,allowMissing) {
     if(error.code==='ENOENT'&&allowMissing)return {state:empty(),persisted:false};
     throw new Error(label+'读取失败，请检查配置文件和存储权限；已有设置未被重置',{cause:error});
   }
+}
+// Reuse only validated snapshots. Capture the identity before reading: an atomic
+// replacement during the read must force another read on the next refresh.
+export function createFileReader(file, schema, label, empty) {
+  let cached;
+  return async (allowMissing, force = false) => {
+    if (force) {
+      cached = undefined;
+      return readStoreFile(file, schema, label, empty, allowMissing);
+    }
+    let info;
+    try { info = await stat(file, {bigint:true}); }
+    catch (error) {
+      cached = undefined;
+      if (error.code === 'ENOENT' && allowMissing) return {state:empty(), persisted:false};
+      throw new Error(label+'读取失败，请检查配置文件和存储权限；已有设置未被重置', {cause:error});
+    }
+    const key = [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+    if (cached?.key === key) return cached.value;
+    const value = await readStoreFile(file, schema, label, empty, allowMissing);
+    cached = value.persisted ? {key, value} : undefined;
+    return value;
+  };
 }
 export async function initializeStore(file,legacyFile,schema,label,empty) {
   return withStorageLock(file,async()=>{

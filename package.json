@@ -1,6 +1,6 @@
 {
   "name": "dsh-retry-manager",
-  "version": "0.3.1-local.1",
+  "version": "0.3.1-local.2",
   "description": "DSH 模型请求重试管理：模型默认、对话覆盖与原生重试状态。",
   "type": "module",
   "license": "MIT",
@@ -45,6 +45,7 @@
     "test:responses": "node scripts/responses-integration.mjs",
     "prepack": "npm run build",
     "test:rules": "node scripts/error-rules-integration.mjs",
+    "test:compact": "node scripts/compact-integration.mjs",
     "test:persistence": "node scripts/persistence-integration.mjs"
   },
   "dependencies": {

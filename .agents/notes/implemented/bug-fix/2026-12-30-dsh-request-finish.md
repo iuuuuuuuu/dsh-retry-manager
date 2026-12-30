@@ -12,6 +12,7 @@ Status: implemented
 
 - 版本差异主要依据随宿主发布的迁移说明：`v0.3.0-rc.4/agent-request-finish-event`、`v0.2.3-alpha.2` 的客户端组件与 React 19，以及会话存储、原生工具注册表和 Agent 创建接口。未采用与本插件无关的账户、硬件和其他扩展迁移。
 - 新版下拉菜单打开时定位到已有规则，避免回车直接采用“移除规则”；确认框内的写入失败独立于后台刷新显示。
+- 设置的分区、会话刷新与收件箱查询见[按需读取重试视图](../feature/2026-12-30-retry-view-refresh.md)。
 
 ## Alternatives considered
 

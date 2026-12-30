@@ -3,8 +3,8 @@ import manifest from '../package.json' with { type: 'json' };
 import { pathToFileURL } from 'node:url';
 import { join, isAbsolute, dirname } from 'node:path';
 import { z } from 'zod';
-import { randomUUID } from 'node:crypto';
-import { createInbox, groupErrors, groupErrorFamilies, errorFamilyKey, partitionErrorEntries } from './errors.js';
+import { createHash, randomUUID } from 'node:crypto';
+import { createInbox, groupErrors, groupFamiliesFromGroups, errorFamilyKey, partitionErrorEntries } from './errors.js';
 import { createCollector } from './observations.js';
 import { decideFailure, ruleTarget, needsRiskConfirmation, NEVER_OVERRIDE } from './rules.js';
 import { createStore } from './state.js';
@@ -30,6 +30,16 @@ const mutation = z.discriminatedUnion('op', [
   z.object({op: z.literal('cancel'), sessionId: identity, retryId: identity}).strict()
 ]);
 const response = (status, body) => new Response(JSON.stringify(body), {status, headers: {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store'}});
+
+function compactFamily({ familyKey, provider, model, count, lastSeen, summaryOnly, variants }) {
+  return { familyKey, provider, model, count, lastSeen, summaryOnly,
+    variants: variants.map(({ latest, occurrences, ...group }) => ({
+      ...group, latest: { sessionId: latest.sessionId },
+      occurrences: occurrences.map(({ id, sessionId, turn, step, seq, time, outcome, decision }) =>
+        ({ id, sessionId, turn, step, seq, time, outcome, decision }))
+    }))
+  };
+}
 
 async function officialExecutor() {
   // Profile-linked plugins need not resolve packages in the runtime's separate tree.
@@ -67,17 +77,27 @@ export async function apply(ctx, config = {}) {
     if (!agent) { const e = new Error('该对话尚未加载，请打开对话后重试'); e.status = 404; throw e; }
     return agent;
   }
-  function currentView(sessionId) {
-    const state = store.snapshot();
-    const result = {version: manifest.version, persistence:{scope:storage.scope,profile:storage.profile}, revision: state.revision, defaultMaxRetries: state.defaultMaxRetries, retryIntervalMs: state.retryIntervalMs,
-      models: Object.entries(state.models).map(([key, maxRetries]) => { const [provider, model] = JSON.parse(key); return {provider, model, maxRetries}; })};
-    if (sessionId) {
-      const agent = sessionFor(sessionId);
-      const selection = agent.model.current() ?? agent.session.requestHeader()?.config ?? agent.options;
-      const provider = selection?.provider;
-      const model = selection?.model;
-      let inherited;
-      if (provider) { try { inherited = ctx.llm.providerRetryPolicy(provider); } catch { /* Deleted route: keep overrides editable. */ } }
+  function providerPolicy(provider) {
+    try { return ctx.llm.providerRetryPolicy(provider); }
+    catch { return undefined; } // Deleted routes stay editable but cannot force a retry.
+  }
+
+  function currentView(sessionId, compact = false) {
+    const agent = sessionId ? sessionFor(sessionId) : undefined;
+    const selection = agent && (agent.model.current() ?? agent.session.requestHeader()?.config ?? agent.options);
+    const { provider, model } = selection ?? {};
+    const brief = compact && !!agent;
+    const state = brief ? store.policySnapshot(sessionId, provider, model) : store.snapshot();
+    const result = brief ? { revision: state.revision } : {
+      version: manifest.version, persistence: { scope: storage.scope, profile: storage.profile },
+      revision: state.revision, defaultMaxRetries: state.defaultMaxRetries, retryIntervalMs: state.retryIntervalMs,
+      models: Object.entries(state.models).map(([key, maxRetries]) => {
+        const [provider, model] = JSON.parse(key);
+        return { provider, model, maxRetries };
+      })
+    };
+    if (agent) {
+      const inherited = provider ? providerPolicy(provider) : undefined;
       const effective = effectivePolicy(state, sessionId, provider, model, inherited);
       const retry = active.get(agent.session);
       result.session = {sessionId, provider, model, override: state.sessions[sessionId] ?? null,
@@ -86,53 +106,77 @@ export async function apply(ctx, config = {}) {
     }
     return result;
   }
-  function errorsView(sessionId) {
-    const state=store.snapshot(),collected=inbox.snapshot();
+
+  // Invalidate every client cursor when the Host or the plugin restarts.
+  const instance = randomUUID();
+  function errorsView(sessionId, compact = false, previousCursor) {
+    const policies = new Map();
+    const policyFor = provider => {
+      if (!policies.has(provider)) policies.set(provider, providerPolicy(provider));
+      return policies.get(provider);
+    };
+    let cursor;
+    if (compact) {
+      // Provider policies can change without either local store being written.
+      // Read those small inputs before cloning or grouping up to 1000 records.
+      for (const {id} of ctx.llm.listProviders()) policyFor(id);
+      cursor = createHash('sha256').update(JSON.stringify([
+        instance, sessionId, store.revision(), inbox.revision(), collector.status(), [...policies]
+      ])).digest('hex');
+      if (cursor === previousCursor) return null;
+    }
+    const state = store.snapshot(), collected = inbox.snapshot();
     function grouped(entries) {
-      const groups=groupErrors(entries,sessionId).map(group=>{
-        let inherited;
-        try { inherited=ctx.llm.providerRetryPolicy(group.provider); } catch { /* Removed route stays inspectable. */ }
+      const groups = groupErrors(entries, sessionId).map(group => {
+        const inherited = policyFor(group.provider);
         const base=effectivePolicy(state,sessionId??group.latest.sessionId,group.provider,group.model,inherited).policy;
         const decision=decideFailure(state.errorRules,group.error,sessionId??group.latest.sessionId,group.provider,group.model,group.error,base,inherited!==undefined);
         const {failure:ignored,...view}=decision;
         return {...group,current:{...view,canOverride:view.canOverride&&group.latest.boundary},
           requiresConfirmation:needsRiskConfirmation(group.error),protected:NEVER_OVERRIDE.has(group.error.code)};
       });
-      const byId=new Map(groups.map(group=>[group.id,group]));
-      const families=groupErrorFamilies(entries,sessionId).map(family=>({...family,variants:family.variants.map(group=>byId.get(group.id))}));
-      return {groups,families};
+      return { groups, families: groupFamiliesFromGroups(groups) };
     }
-    const scoped=collected.entries.filter(entry=>!sessionId||entry.sessionId===sessionId);
-    const partition=partitionErrorEntries(scoped,state.errorRules,collected.ignored);
-    const configured=grouped(partition.configured).families;
-    const configuredIds=new Set(configured.flatMap(family=>family.variants.map(group=>group.id)));
-    for (const item of collected.ignored) {
-      const family=grouped([item.sample]).families[0],group=family?.variants[0];
-      if (!group?.current.ruleId||configuredIds.has(group.id)) continue;
-      const variant={...group,count:0,occurrences:[],summaryOnly:true};
-      const existing=configured.find(candidate=>candidate.familyKey===family.familyKey);
+    const scoped = sessionId ? collected.entries.filter(entry => entry.sessionId === sessionId) : collected.entries;
+    const partition = partitionErrorEntries(scoped, state.errorRules, collected.ignored);
+    const configured = grouped(partition.configured).families;
+    const configuredIds = new Set(configured.flatMap(family => family.variants.map(group => group.id)));
+    const byFamily = new Map(configured.map(family => [family.familyKey, family]));
+    const ignored = grouped(partition.ignored).families;
+    const seen = new Set(ignored.map(family => family.familyKey));
+    for (const { key, sample } of collected.ignored) {
+      if (sessionId && sample.sessionId !== sessionId) continue;
+      const family = grouped([sample]).families[0];
+      const group = family.variants[0];
+      const variant = { ...group, count: 0, occurrences: [], summaryOnly: true };
+      const summary = { ...family, summaryOnly: true, count: 0, variants: [variant] };
+      if (!seen.has(key)) ignored.push(summary);
+      if (!group.current.ruleId || configuredIds.has(group.id)) continue;
+      const existing = byFamily.get(family.familyKey);
       if (existing) existing.variants.push(variant);
-      else configured.push({...family,summaryOnly:true,count:0,variants:[variant]});
+      else { configured.push(summary); byFamily.set(family.familyKey, summary); }
       configuredIds.add(group.id);
     }
-    const ignored=grouped(partition.ignored).families,seen=new Set(ignored.map(family=>family.familyKey));
-    for (const item of collected.ignored) {
-      if (seen.has(item.key)||sessionId&&item.sample.sessionId!==sessionId) continue;
-      const family=grouped([item.sample]).families[0];
-      if (family) ignored.push({...family,summaryOnly:true,count:0,
-        variants:family.variants.map(group=>({...group,count:0,occurrences:[]}))});
+    const views = { pending: grouped(partition.pending).families, configured, ignored };
+    if (compact) {
+      for (const name of Object.keys(views)) views[name] = views[name].map(compactFamily);
     }
-    return {revision:state.revision,inboxRevision:collected.revision,visibilityRevision:collected.visibilityRevision,
-      ...grouped(collected.entries),
-      views:{pending:grouped(partition.pending).families,configured,ignored},
-      rules:state.errorRules,collectionError:collector.status(),retentionDays:30,maxEvents:1000,sessionId:sessionId??null};
+    const rules = compact && sessionId
+      ? state.errorRules.filter(rule => rule.scope !== 'session' || rule.target === sessionId)
+      : state.errorRules;
+    return { revision: state.revision, inboxRevision: collected.revision, visibilityRevision: collected.visibilityRevision,
+      ...(compact ? {cursor} : grouped(collected.entries)), views, rules,
+      collectionError: collector.status(), retentionDays: 30, maxEvents: 1000, sessionId: sessionId ?? null };
   }
 
-  async function mutate(input) {
+  async function mutate(input, compact, displaySession) {
+    const resultView = legacyScope => errorsView(compact ? displaySession : legacyScope, compact);
     if (disposed) throw new Error('插件正在重新加载，请稍后再试');
     if (input.op === 'sync-errors') {
       await collector.sync(input.sessionId);
-      return errorsView(input.sessionId);
+      await store.refresh();
+      await inbox.prune();
+      return resultView(input.sessionId);
     }
     if (input.op === 'ignore-error' || input.op === 'restore-error') {
       await store.refresh();await collector.drain();await inbox.refresh();
@@ -143,7 +187,7 @@ export async function apply(ctx, config = {}) {
         if (!group) { const e=new Error('该错误已不在待处理记录中，请刷新');e.status=404;throw e; }
         await inbox.setIgnored(input.revision,errorFamilyKey(group.provider,group.model,group.error),group.latest);
       }
-      return errorsView(input.sessionId);
+      return resultView(input.sessionId);
     }
     if (input.op === 'error-rule') {
       await collector.drain();await inbox.refresh();
@@ -168,21 +212,23 @@ export async function apply(ctx, config = {}) {
         draft.errorRules.push({id:existing?.id ?? randomUUID(), scope:input.scope, target, action:input.action, error:group.error,
           confirmedRisk:input.action==='allow' && input.confirmRisk, createdAt:existing?.createdAt ?? now, updatedAt:now});
       });
-      return errorsView(input.scope==='session' ? sessionId : undefined);
+      return resultView(input.scope==='session' ? sessionId : undefined);
     }
     if (input.op === 'remove-error-rule') {
+      await collector.drain();
+      await inbox.refresh();
       await store.update(input.revision, draft => {
         if (!draft.errorRules.some(rule => rule.id===input.ruleId)) { const e=new Error('该规则已被移除，请刷新'); e.status=409; throw e; }
         draft.errorRules = draft.errorRules.filter(rule => rule.id!==input.ruleId);
       });
-      return errorsView();
+      return resultView();
     }
     if (input.op === 'cancel') {
       const agent = sessionFor(input.sessionId);
       if (active.get(agent.session)?.retryId !== input.retryId) { const e = new Error('该次重试已结束，未停止后续任务'); e.status = 409; throw e; }
       agent.cancel({kind: 'user'}, {keepInbox: true});
       await agent.whenIdle();
-      return currentView(input.sessionId);
+      return currentView(input.sessionId, compact);
     }
     if (input.op === 'session') sessionFor(input.sessionId);
     await store.update(input.revision, draft => {
@@ -198,33 +244,51 @@ export async function apply(ctx, config = {}) {
         if (input.maxRetries === null) delete draft.sessions[input.sessionId]; else draft.sessions[input.sessionId] = count(input.maxRetries);
       }
     });
-    return currentView(input.op === 'session' ? input.sessionId : undefined);
+    return currentView(input.op === 'session' ? input.sessionId : undefined, compact);
   }
   ctx.inject(['connection'], child => child.connection.fetch.register({
     path: route, methods: ['GET', 'POST'], requestBody: 'buffered',
     async fetch(request) {
       try {
         if (disposed) return response(503, {error: '插件正在重新加载'});
+        const { searchParams } = new URL(request.url);
+        const compact = searchParams.get('compact') === '1';
+        const rawId = searchParams.get('session');
+        const id = rawId === null ? undefined : identity.parse(rawId);
         if (request.method === 'GET') {
-          const url = new URL(request.url);
-          if (url.searchParams.get('catalog') === '1') {
+          const catalogMode = searchParams.get('catalog');
+          if (catalogMode === 'providers') {
+            const providers = ctx.llm.listProviders().map(({id, name}) => ({id, name: name ?? id}));
+            return response(200, {providers});
+          }
+          if (catalogMode === '1') {
+            const selected = searchParams.get('provider');
             const catalog = [];
             for (const provider of ctx.llm.listProviders()) {
+              if (selected !== null && provider.id !== selected) continue;
               try { for (const model of await ctx.llm.listModels(provider.id)) catalog.push({provider: provider.id, providerName: provider.name ?? provider.id, model: model.id, name: model.name ?? model.id}); }
-              catch { /* One unavailable provider must not hide other routes or saved rules. */ }
+              catch {
+                if (selected !== null) return response(502, {error: '无法加载该提供商的模型，可手动填写模型 ID。'});
+                // A failing provider must not hide the rest of the legacy catalog.
+              }
             }
             return response(200, {catalog});
           }
           await store.refresh();
-          const rawId = url.searchParams.get('session');
-          const id = rawId === null ? undefined : identity.parse(rawId);
-          if (url.searchParams.get('errors') === '1') { await collector.drain(); await inbox.prune(); return response(200, errorsView(id)); }
-          return response(200, currentView(id));
+          if (searchParams.get('errors') === '1') {
+            await collector.drain();
+            await inbox.prune();
+            const view = errorsView(id, compact, searchParams.get('cursor'));
+            return view === null
+              ? new Response(null, {status: 204, headers: {'cache-control': 'no-store'}})
+              : response(200, view);
+          }
+          return response(200, currentView(id, compact));
         }
         let body;
         try { body = await request.json(); } catch { return response(400, {error: '请求必须是有效 JSON'}); }
         const input = mutation.parse(body);
-        const operation = mutate(input);
+        const operation = mutate(input, compact, id);
         running.add(operation);
         try { return response(200, await operation); } finally { running.delete(operation); }
       } catch (error) {

@@ -3,7 +3,9 @@ import { errorSignature, groupId } from './errors.js';
 // Only terminal model failure facts are read. Text/reasoning/tool deltas are never retained.
 export function attemptFailure(event) {
   if (event.type !== 'assistant/attempt') return;
-  for (const record of [...event.data.stream ?? []].reverse()) {
+  const stream = event.data.stream ?? [];
+  for (let i = stream.length - 1; i >= 0; i--) {
+    const record = stream[i];
     const chunk = record.type === 'chunk' ? record.chunk : undefined;
     if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') return chunk.reason.failure;
   }
@@ -23,29 +25,25 @@ export function createCollector(ctx, inbox) {
     const failure = attemptFailure(event);
     if (failure) {
       const signature = errorSignature(failure);
-      const value = {id:session.id+':'+event.seq, groupId:groupId(route?.provider ?? '', route?.model ?? '', signature.fingerprint),
+      return {id:session.id+':'+event.seq, groupId:groupId(route?.provider ?? '', route?.model ?? '', signature.fingerprint),
         sessionId:session.id, provider:route?.provider ?? '', model:route?.model ?? '', turn:data.turn, step:data.step,
         seq:event.seq, time:event.time, error:signature, boundary:true, outcome:'observed'};
-      write(value); return value;
     }
     if (event.type === 'llm/retry' || event.type === 'llm/retry-started') {
       if (previous?.turn === data.turn && previous.step === data.step) {
-        const value = {...previous, outcome:event.type === 'llm/retry' ? 'scheduled' : 'retrying'};
-        write(value); return value;
+        return {...previous, outcome:event.type === 'llm/retry' ? 'scheduled' : 'retrying'};
       }
     }
     if (event.type === 'turn/end' && data.reason?.kind === 'error') {
       const signature = errorSignature(data.reason.error);
       if (previous?.turn === data.turn && previous.error.fingerprint === signature.fingerprint) {
-        const value = {...previous, outcome:'terminal'}; write(value); return value;
+        return {...previous, outcome:'terminal'};
       }
       // Preparation/middleware errors do not necessarily cross the request recovery hook.
-      const value = {id:session.id+':'+event.seq, groupId:groupId(route?.provider ?? '', route?.model ?? '', signature.fingerprint),
+      return {id:session.id+':'+event.seq, groupId:groupId(route?.provider ?? '', route?.model ?? '', signature.fingerprint),
         sessionId:session.id, provider:route?.provider ?? '', model:route?.model ?? '', turn:data.turn, step:previous?.turn === data.turn ? previous.step : 0,
         seq:event.seq, time:event.time, error:signature, boundary:false, outcome:'terminal'};
-      write(value); return value;
     }
-    return previous;
   }
   return {
     observe(session, event) {
@@ -53,7 +51,7 @@ export function createCollector(ctx, inbox) {
       if (!['assistant/attempt', 'llm/retry', 'llm/retry-started', 'turn/end'].includes(event.type)) return;
       const route = session.requestHeader()?.config;
       const value = remember(session, event, route, live.get(session));
-      if (value) live.set(session, value);
+      if (value) { live.set(session, value); write(value); }
     },
     recover(payload, decision) {
       const session = payload.agent.session;
@@ -67,16 +65,25 @@ export function createCollector(ctx, inbox) {
       const query = ctx.get('sessionQuery');
       if (!query) throw new Error('当前宿主没有被动会话读取能力；仍会自动收集新错误。');
       const observation = await query.observeSession(sessionId, {projectionMode:'none'});
+      const batch = [];
       try {
         const session = {id:sessionId}; let route, previous;
-        const start = Math.max(observation.inheritedEventCount, observation.events.length-2000);
-        for (const event of observation.events) {
+        const {events, inheritedEventCount} = observation;
+        const start = Math.max(inheritedEventCount, events.length-2000);
+        // The first attempt can inherit a route from before the replay window.
+        for (let i = start - 1; i >= 0; i--) {
+          if (events[i].type === 'request/header') { route = events[i].data.header.config; break; }
+        }
+        for (let i = start; i < events.length; i++) {
+          const event = events[i];
           if (event.type === 'request/header') route = event.data.header.config;
           if (event.type === 'step/start' || event.type === 'turn/start') previous = undefined;
-          if (event.seq < start) continue;
-          previous = remember(session, event, route, previous);
+          const value = remember(session, event, route, previous);
+          if (value) { batch.push(value); previous = value; }
         }
       } finally { observation[Symbol.dispose](); }
+      try { await inbox.recordMany(batch); }
+      catch (cause) { throw new Error('历史错误写入失败，请检查收件箱文件及存储权限；重试策略未改变。', {cause}); }
       await this.drain();
     },
     status: () => error,

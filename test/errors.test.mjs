@@ -5,7 +5,8 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {errorSignature,createInbox,groupId,groupErrors,groupErrorFamilies,errorFamilyKey,partitionErrorEntries} from '../src/errors.js';
-import {decideFailure,executionPolicy,ruleTarget,errorRuleSchema} from '../src/rules.js';
+import {decideFailure,executionPolicy,ruleTarget,ruleSignature,errorRuleSchema} from '../src/rules.js';
+import {describeRules,editSavedRule} from '../src/rule-management.js';
 import {createStore} from '../src/state.js';
 const policy={mode:'normal',maxRetries:3,retryableCodes:['SERVER','TRANSPORT'],initialDelayMs:100,maxDelayMs:100,jitterRatio:0};
 const f={code:'PI_AI_ERROR',message:'Gateway failed an unclassified request'};
@@ -137,4 +138,67 @@ test('ignoring while a newer occurrence is queued preserves the latest redacted 
   const recording=inbox.record(newer),ignoring=inbox.setIgnored(0,key,older);await Promise.all([recording,ignoring]);
   assert.equal(inbox.snapshot().ignored[0].sample.id,newer.id);assert.equal(inbox.snapshot().visibilityRevision,1);
  }finally{await rm(dir,{recursive:true,force:true});}
+});
+
+test('only the confirmed 403 pre-charge template ignores changing amounts and redacted request ids',()=>{
+  const quota=(amount,id='fixture')=>({code:'AUTH',message:
+    'Factory: Not enough quota to pre-consume for this request: ¥0.01 remaining, ¥'+amount+
+    ' required (request-id='+id+') (HTTP 403, insufficient_user_quota)'});
+  const first=errorSignature(quota(1));
+  const second=errorSignature({...quota(2.34),status:403});
+  const third=errorSignature(quota(9,randomUUID()));
+  const normalized=ruleSignature(first);
+  assert.notEqual(first.fingerprint,second.fingerprint);
+  assert.equal(normalized.status,403);
+  assert.ok(normalized.message.includes('¥[金额] required'));
+  assert.deepEqual(normalized,ruleSignature(second));
+  assert.deepEqual(normalized,ruleSignature(third));
+  assert.equal(ruleSignature(normalized),normalized);
+  const allowed={...rule('model','allow'),error:normalized,confirmedRisk:true,requestBoundary:true};
+  assert.throws(()=>errorRuleSchema.parse({...allowed,requestBoundary:false}));
+  assert.throws(()=>errorRuleSchema.parse({...allowed,confirmedRisk:false}));
+  const decision=(rules,sample,available=true)=>decideFailure(rules,sample,'s','p','m',sample,policy,available);
+  assert.equal(decision([allowed],second).retryable,true);
+  assert.equal(decision([allowed],second,false).retryable,false);
+  const original=quota(1);
+  for (const failure of [{...original,status:401}, {...original,code:'INVALID_REQUEST'},
+    {...original,message:original.message.replace('403','401')},
+    {...original,message:original.message.replace('insufficient_user_quota','permission_denied')},
+    {...original,message:original.message+' extra'}, {code:'AUTH',status:403,message:'insufficient_user_quota'}]) {
+    const other=errorSignature(failure);
+    assert.equal(ruleSignature(other),other);
+    assert.equal(decision([allowed],other).ruleId,null);
+    assert.equal(decision([allowed],other).retryable,false);
+  }
+  const exact={...rule('model','deny'),error:first};
+  assert.equal(decision([exact],second).ruleId,null);
+  assert.equal(decision([allowed,exact],first).ruleId,exact.id);
+  assert.equal(decision([exact,allowed],second).ruleId,allowed.id);
+  const local={...rule('session','keep'),error:normalized};
+  assert.equal(decision([exact,local],first).ruleId,local.id);
+});
+
+test('expired legacy rules use only genuine request evidence for future overrides',()=>{
+  const inbox={entries:[],ignored:[]};
+  const keep=rule('model','keep');
+  const change={scope:'model',target:keep.target,ruleId:keep.id,action:'allow',confirmRisk:true};
+  const canAllow=()=>describeRules([keep],inbox)[keep.id].targets.find(t=>t.scope===keep.scope).canAllow;
+  assert.equal(canAllow(),false);
+  assert.throws(()=>editSavedRule([keep],change,inbox),{status:400});
+  editSavedRule([keep],{...change,action:'deny'},inbox);
+  assert.equal(keep.action,'deny');
+  inbox.entries.push({id:'1',error,sessionId:'s',provider:'p',model:'m',boundary:true});
+  assert.equal(canAllow(),true);
+  assert.throws(()=>editSavedRule([keep],change,inbox,'different'),{status:400});
+  editSavedRule([keep],change,inbox,'s');
+  assert.equal(keep.requestBoundary,true);
+  inbox.entries=[];
+  const legacy=rule('model','allow');
+  editSavedRule([legacy],{...change,ruleId:legacy.id,action:'deny'},inbox);
+  assert.equal(legacy.requestBoundary,true);
+  editSavedRule([legacy],{...change,ruleId:legacy.id},inbox);
+  assert.equal(legacy.action,'allow');
+  const protectedRule={...rule('model','keep'),error:errorSignature({code:'ABORTED',message:'cancelled'}),requestBoundary:true};
+  for (const action of ['deny','allow']) assert.throws(()=>editSavedRule([protectedRule],
+    {...change,ruleId:protectedRule.id,action},inbox),{status:400});
 });

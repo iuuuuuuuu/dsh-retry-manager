@@ -76,14 +76,34 @@ exports.ruleEditor = (group, rules, sessionId, view) => {
   const session = sessionId || group.latest.sessionId;
   const targets = {session, model:JSON.stringify([group.provider, group.model]), global:'*'};
   const saved = {};
+  const canAllow = !group.protected && (group.canAllow ?? group.current?.canOverride ?? false);
   for (const rule of rules) {
-    if (rule.target === targets[rule.scope] && rule.error.fingerprint === group.error.fingerprint) {
-      saved[rule.scope] = rule.action;
-    }
+    if (rule.target !== targets[rule.scope]) continue;
+    if (rule.error.fingerprint === group.error.fingerprint) saved[rule.scope] = rule.action;
+    else if (rule.error.fingerprint === group.ruleFingerprint) saved[rule.scope] ??= rule.action;
   }
   const scope = saved.session ? 'session' : saved.model ? 'model' : saved.global ? 'global' : 'model';
   const key = JSON.stringify([view, group.id, session, saved.session, saved.model, saved.global]);
-  return {session, scope, saved, key, canSave:(scope, action) => !!action && saved[scope] !== action};
+  return {session, scope, saved, key, canAllow,
+    canAllowFor:value=>canAllow && (value!=='session' || group.canAllowInSession!==false),
+    canSave:(scope,action) => !!action && saved[scope]!==action};
+};
+
+// Use stable scope + target pairs. Never infer a target from the first record
+// after a refresh or silently move a rule onto an existing one.
+exports.savedEditor = (rule, info, rules, draft) => {
+  const scope = draft?.scope ?? rule.scope;
+  const action = draft?.action ?? rule.action;
+  const target = draft?.target ?? rule.target;
+  const destination = info.targets.find(item=>item.scope===scope && item.target===target);
+  const moving = scope!==rule.scope || target!==rule.target;
+  const collision = moving && rules.some(item=>item.id!==rule.id && item.scope===scope
+    && item.target===target && item.error.fingerprint===rule.error.fingerprint);
+  const allowed = value => value==='keep' || (!info.protected && (value==='deny' || (value==='allow' && !!destination?.canAllow)));
+  const canSave = !!destination && !collision && allowed(action) && (moving || action!==rule.action);
+  const confirm = action==='allow' && (scope==='global' || info.requiresConfirmation);
+  return {scope,target,action,moving,collision,missingTarget:!destination,allowed,canSave,confirm,
+    input:{op:'edit-error-rule',ruleId:rule.id,scope,target,action,copy:moving && !!draft?.copy}};
 };
 
 // Filter the snapshot, not individual rendered pages. A saved deny is different
@@ -109,7 +129,12 @@ exports.filterInbox = function filterInbox(data, tab, {text='', action='', scope
   }
 
   if (rules) {
-    const items = source.filter(rule => matches(rule.error, rule.target, rule.action, rule.scope));
+    const items = source.filter(rule => {
+      if (matches(rule.error,rule.target,rule.action,rule.scope)) return true;
+      // All terms must describe the same visible record, not unrelated sessions.
+      return words.length && data.ruleInfo?.[rule.id]?.history.some(entry => matches(rule.error,
+        [rule.target,entry.provider,entry.model,entry.sessionId].join(' '),rule.action,rule.scope));
+    });
     return {items, total:source.length, filtered};
   }
   const items = [];

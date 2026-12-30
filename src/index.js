@@ -6,7 +6,8 @@ import { z } from 'zod';
 import { createHash, randomUUID } from 'node:crypto';
 import { createInbox, groupErrors, groupFamiliesFromGroups, errorFamilyKey, partitionErrorEntries } from './errors.js';
 import { createCollector } from './observations.js';
-import { decideFailure, ruleTarget, needsRiskConfirmation, NEVER_OVERRIDE } from './rules.js';
+import { decideFailure, ruleSignature, needsRiskConfirmation, NEVER_OVERRIDE } from './rules.js';
+import { describeRules, editSavedRule, findVisibleRule, observedFailures, saveObservedRule } from './rule-management.js';
 import { createStore } from './state.js';
 import { count, effectivePolicy, modelKey, MAX_RETRIES, MIN_RETRY_INTERVAL_MS, MAX_RETRY_INTERVAL_MS } from './policy.js';
 import { installExecutor } from './retry.js';
@@ -23,6 +24,8 @@ const mutation = z.discriminatedUnion('op', [
   z.object({op: z.literal('model'), revision, provider: identity, model: identity, maxRetries: retries.nullable()}).strict(),
   z.object({op: z.literal('session'), revision, sessionId: identity, maxRetries: retries.nullable()}).strict(),
   z.object({op:z.literal('error-rule'), revision, errorId:z.string().regex(/^[a-f0-9]{64}$/), scope:z.enum(['session','model','global']), action:z.enum(['keep','allow','deny']), sessionId:identity.optional(), confirmRisk:z.boolean().default(false)}).strict(),
+  z.object({op:z.literal('edit-error-rule'), revision, ruleId:z.string().uuid(), scope:z.enum(['session','model','global']),
+    target:z.string().min(1).max(600), action:z.enum(['keep','allow','deny']), confirmRisk:z.boolean().default(false), copy:z.boolean().default(false)}).strict(),
   z.object({op:z.literal('remove-error-rule'), revision, ruleId:z.string().uuid()}).strict(),
   z.object({op:z.literal('ignore-error'),revision,errorId:z.string().regex(/^[a-f0-9]{64}$/),sessionId:identity.optional()}).strict(),
   z.object({op:z.literal('restore-error'),revision,familyKey:z.string().min(1).max(1200),sessionId:identity.optional()}).strict(),
@@ -58,7 +61,7 @@ export async function apply(ctx, config = {}) {
   const store=await createStore(storage.stateFile,{legacyFile:storage.legacyStateFile});
   const inbox=await createInbox(join(dirname(storage.stateFile),'errors.json'),{
     legacyFile:storage.legacyStateFile?join(dirname(storage.legacyStateFile),'errors.json'):undefined});
-  const collector = createCollector(ctx, inbox);
+  const collector = createCollector(ctx, inbox, store);
   const active = new WeakMap();
   let disposed = false;
   const running = new Set();
@@ -79,7 +82,7 @@ export async function apply(ctx, config = {}) {
   }
   function providerPolicy(provider) {
     try { return ctx.llm.providerRetryPolicy(provider); }
-    catch { return undefined; } // Deleted routes stay editable but cannot force a retry.
+    catch { return undefined; } // The route can be re-enabled later; never fabricate an execution policy.
   }
 
   function currentView(sessionId, compact = false) {
@@ -126,14 +129,21 @@ export async function apply(ctx, config = {}) {
       if (cursor === previousCursor) return null;
     }
     const state = store.snapshot(), collected = inbox.snapshot();
+    const {requests} = observedFailures(collected,sessionId);
     function grouped(entries) {
       const groups = groupErrors(entries, sessionId).map(group => {
         const inherited = policyFor(group.provider);
         const base=effectivePolicy(state,sessionId??group.latest.sessionId,group.provider,group.model,inherited).policy;
         const decision=decideFailure(state.errorRules,group.error,sessionId??group.latest.sessionId,group.provider,group.model,group.error,base,inherited!==undefined);
         const {failure:ignored,...view}=decision;
+        const normalized = ruleSignature(group.error);
+        const protectedCode = NEVER_OVERRIDE.has(group.error.code);
+        const evidence = requests.get(group.id);
         return {...group,current:{...view,canOverride:view.canOverride&&group.latest.boundary},
-          requiresConfirmation:needsRiskConfirmation(group.error),protected:NEVER_OVERRIDE.has(group.error.code)};
+          canAllow:!protectedCode && !!evidence, providerAvailable:inherited!==undefined,
+          ...(evidence && !evidence.has(group.latest.sessionId) ? {canAllowInSession:false} : {}),
+          ...(normalized!==group.error ? {ruleFingerprint:normalized.fingerprint} : {}),
+          requiresConfirmation:needsRiskConfirmation(group.error),protected:protectedCode};
       });
       return { groups, families: groupFamiliesFromGroups(groups) };
     }
@@ -165,7 +175,7 @@ export async function apply(ctx, config = {}) {
       ? state.errorRules.filter(rule => rule.scope !== 'session' || rule.target === sessionId)
       : state.errorRules;
     return { revision: state.revision, inboxRevision: collected.revision, visibilityRevision: collected.visibilityRevision,
-      ...(compact ? {cursor} : grouped(collected.entries)), views, rules,
+      ...(compact ? {cursor,ruleInfo:describeRules(rules,collected,sessionId)} : grouped(collected.entries)), views, rules,
       collectionError: collector.status(), retentionDays: 30, maxEvents: 1000, sessionId: sessionId ?? null };
   }
 
@@ -173,8 +183,8 @@ export async function apply(ctx, config = {}) {
     const resultView = legacyScope => errorsView(compact ? displaySession : legacyScope, compact);
     if (disposed) throw new Error('插件正在重新加载，请稍后再试');
     if (input.op === 'sync-errors') {
-      await collector.sync(input.sessionId);
       await store.refresh();
+      await collector.sync(input.sessionId);
       await inbox.prune();
       return resultView(input.sessionId);
     }
@@ -191,34 +201,26 @@ export async function apply(ctx, config = {}) {
     }
     if (input.op === 'error-rule') {
       await collector.drain();await inbox.refresh();
-      const snapshot=inbox.snapshot();
-      const available=[...snapshot.entries,...snapshot.ignored.map(item=>item.sample)];
-      const group = groupErrors(available).find(group => group.id === input.errorId);
+      const observed = observedFailures(inbox.snapshot(),displaySession);
+      const group = groupErrors(observed.samples).find(group => group.id === input.errorId);
       if (!group) { const e = new Error('该错误已超出保留范围，请刷新收件箱'); e.status=404; throw e; }
-      const sessionId = input.sessionId ?? group.latest.sessionId;
-      if (input.scope === 'session' && !available.some(entry => entry.groupId === group.id && entry.sessionId === sessionId)) {
-        const e=new Error('目标会话没有该错误记录'); e.status=400; throw e;
+      if (displaySession && input.scope==='session' && (input.sessionId ?? group.latest.sessionId)!==displaySession) {
+        throw Object.assign(new Error('不能修改其他会话的规则'),{status:400});
       }
-      if ((input.action !== 'keep' && NEVER_OVERRIDE.has(group.error.code)) || (input.action === 'allow' && !group.latest.boundary)) {
-        const e = new Error('该错误未进入模型请求恢复边界，或由取消／专属恢复处理，不能强制重试'); e.status=400; throw e;
-      }
-      if (input.action === 'allow' && (needsRiskConfirmation(group.error) || input.scope==='global') && !input.confirmRisk) {
-        const e = new Error('放行认证／配额等风险错误或全局规则需要额外确认；每次重试可能产生费用'); e.status=400; throw e;
-      }
-      const target = ruleTarget(input.scope, sessionId, group.provider, group.model), now=Date.now();
-      await store.update(input.revision, draft => {
-        const existing = draft.errorRules.find(rule => rule.scope===input.scope && rule.target===target && rule.error.fingerprint===group.error.fingerprint);
-        draft.errorRules = draft.errorRules.filter(rule => !(rule.scope===input.scope && rule.target===target && rule.error.fingerprint===group.error.fingerprint));
-        draft.errorRules.push({id:existing?.id ?? randomUUID(), scope:input.scope, target, action:input.action, error:group.error,
-          confirmedRisk:input.action==='allow' && input.confirmRisk, createdAt:existing?.createdAt ?? now, updatedAt:now});
-      });
-      return resultView(input.scope==='session' ? sessionId : undefined);
+      await store.update(input.revision, draft => saveObservedRule(draft.errorRules,input,group,observed));
+      return resultView(input.scope==='session' ? input.sessionId ?? group.latest.sessionId : undefined);
+    }
+    if (input.op === 'edit-error-rule') {
+      await collector.drain();await inbox.refresh();
+      const snapshot = inbox.snapshot();
+      await store.update(input.revision, draft => editSavedRule(draft.errorRules,input,snapshot,displaySession));
+      return resultView();
     }
     if (input.op === 'remove-error-rule') {
       await collector.drain();
       await inbox.refresh();
       await store.update(input.revision, draft => {
-        if (!draft.errorRules.some(rule => rule.id===input.ruleId)) { const e=new Error('该规则已被移除，请刷新'); e.status=409; throw e; }
+        findVisibleRule(draft.errorRules,input.ruleId,displaySession);
         draft.errorRules = draft.errorRules.filter(rule => rule.id!==input.ruleId);
       });
       return resultView();

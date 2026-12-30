@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { normalizeRetryFailure } from './policy.js';
 
@@ -14,17 +15,39 @@ export const errorSignatureSchema = z.object({
 export const errorRuleSchema = z.object({
   id: z.string().uuid(), scope: z.enum(['session', 'model', 'global']), target: z.string().max(600),
   action: z.enum(['keep', 'allow', 'deny']), error: errorSignatureSchema,
+  // A retained request marker lets an expired sample stay editable without
+  // permitting a preparation-only failure to force recovery.
+  requestBoundary: z.boolean().optional(),
   confirmedRisk: z.boolean(), createdAt: z.number().int().nonnegative(), updatedAt: z.number().int().nonnegative()
 }).strict().refine(rule => (!NEVER_OVERRIDE.has(rule.error.code) || rule.action==='keep')
-  && (rule.action!=='allow' || (!(needsRiskConfirmation(rule.error) || rule.scope==='global') || rule.confirmedRisk)), '风险错误需明确确认；取消和专属恢复错误不可强制重试');
+  && (rule.action!=='allow' || (rule.requestBoundary!==false && (!(needsRiskConfirmation(rule.error) || rule.scope==='global') || rule.confirmedRisk))), '风险错误需明确确认；取消和专属恢复错误不可强制重试');
 export function ruleTarget(scope, sessionId, provider, model) {
   return scope === 'global' ? '*' : scope === 'session' ? sessionId : JSON.stringify([provider, model]);
 }
+// The pre-charge estimate changes on every request. Only new rules for this
+// precise 403 template ignore the amount. Old exact rules keep their identity.
+export function ruleSignature(error) {
+  if (error.code !== 'AUTH' || (error.status != null && error.status !== 403)) return error;
+  const template = /^(?:Factory: )?Not enough quota to pre-consume for this request: \[已脱敏\] remaining, [¥￥$]\d+(?:\.\d+)? required \(request-id=\[(?:请求)?标识\]\) \(HTTP 403, insufficient_user_quota\)$/i;
+  if (!template.test(error.message)) return error;
+  const message = error.message.replace('request-id=[请求标识]', 'request-id=[标识]')
+    .replace(/([¥￥$])\d+(?:\.\d+)? required/i, '$1[金额] required');
+  const fingerprint = createHash('sha256').update(JSON.stringify([error.code,403,message])).digest('hex');
+  return {...error,status:403,message,fingerprint};
+}
+
 export function matchedRule(rules, error, sessionId, provider, model) {
+  if (!rules?.length) return;
+  const normalized = ruleSignature(error);
   for (const scope of ['session', 'model', 'global']) {
     const target = ruleTarget(scope, sessionId, provider, model);
-    const rule = (rules ?? []).find(rule => rule.scope === scope && rule.target === target && rule.error.fingerprint === error.fingerprint);
-    if (rule) return rule;
+    let template;
+    for (const rule of rules) {
+      if (rule.scope !== scope || rule.target !== target) continue;
+      if (rule.error.fingerprint === error.fingerprint) return rule;
+      if (rule.error.fingerprint === normalized.fingerprint) template = rule;
+    }
+    if (template) return template;
   }
 }
 export function decideFailure(rules, error, sessionId, provider, model, failure, basePolicy, hasProviderPolicy = true) {

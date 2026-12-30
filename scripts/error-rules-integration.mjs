@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createTestHost, llm, load, requireDsh } from './test-host.mjs';
-import {mkdtemp,readFile,writeFile,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,writeFile,rm,stat} from 'node:fs/promises';
 import { join } from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
@@ -55,6 +55,21 @@ try{
  retryFiber=await mount(plugin,{stateFile});
  async function request(body,query='') {const route=routes.get('/api/dsh-retry-manager');assert.ok(route,'real host API route registered');const res=await route.fetch(new Request('http://local/api/dsh-retry-manager'+query,body?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}:undefined));return {status:res.status,value:await res.json()};}
  async function view(sessionId){const x=await request(undefined,'?errors=1'+(sessionId?'&session='+sessionId:''));assert.equal(x.status,200);assert.equal(x.value.collectionError,null);return x.value;}
+ async function inboxSnapshot() {
+  const {inboxRevision,groups}=await view();
+  const file=await readFile(inboxFile,'utf8');
+  const {ino,mtimeNs}=await stat(inboxFile,{bigint:true});
+  assert.equal(inboxRevision,JSON.parse(file).revision);
+  return {inboxRevision,counts:groups.map(g=>[g.id,g.count]),ino,mtimeNs,file};
+ }
+ async function syncWithoutWrites(test,before) {
+  const callCount=calls.get(test.marker);
+  const sync=await request({op:'sync-errors',sessionId:test.agent.id});
+  assert.equal(sync.status,200,JSON.stringify(sync.value));
+  assert.equal(calls.get(test.marker),callCount);
+  assert.deepEqual(await inboxSnapshot(),before,'sync must not re-add configured failures');
+  return sync.value;
+ }
  async function configure(change){const old=(await request()).value;const x=await request({...change,revision:old.revision});assert.equal(x.status,200,JSON.stringify(x.value));return x.value;}
  async function setRule(group,scope,action,sessionId,confirmRisk=false){const old=await view();const x=await request({op:'error-rule',errorId:group.id,scope,action,sessionId,confirmRisk,revision:old.revision});assert.equal(x.status,200,JSON.stringify(x.value));return x.value;}
  async function removeRules(){for(const r of (await view()).rules){const x=await request({op:'remove-error-rule',ruleId:r.id,revision:(await view()).revision});assert.equal(x.status,200);}}
@@ -65,10 +80,18 @@ try{
  await configure({op:'default',maxRetries:2,retryIntervalMs:100});
  let a=await agent(['custom']),events=await run(a,['custom']);assert.equal(calls.get(a.marker),1);assert.equal(kind(events),'error');let groups=await view(a.agent.id);let custom=groups.groups.find(x=>x.error.message.includes('Gateway unclassified'));assert.ok(custom);assert.equal(custom.count,1);assert.equal(custom.current.action,'keep');assert.equal(custom.current.retryable,false);report('unclassified failure automatically archived without changing original recovery');
  const configRevision=groups.revision;await run(a,['custom']);groups=await view(a.agent.id);assert.equal(groups.revision,configRevision);assert.equal(groups.groups[0].count,2);report('same-error attempts deduplicate by event, aggregate, and never change settings revision');
+ const customCount=async test=>(await view(test.agent.id)).groups.find(g=>g.error.fingerprint===custom.error.fingerprint)?.count??0;
+ const beforeAllow=await inboxSnapshot();
  await setRule(custom,'model','allow',a.agent.id);assert.equal(calls.get(a.marker),1,'rule save must not restart previous failed turn');events=await run(a,['custom','ok']);assert.equal(calls.get(a.marker),2);assert.equal(kind(events),'completed');assert.equal(retries(events).length,1);assert.equal(retries(events)[0].data.failure.code,'PI_AI_ERROR');report('model-specific explicit allow retries the real Responses request and preserves original code');
- let b=await agent(['custom','ok']);events=await run(b,['custom','ok']);assert.equal(calls.get(b.marker),2);let other=await agent(['custom','ok'],'other-fixture');await run(other,['custom','ok']);assert.equal(calls.get(other.marker),1);let secondModel=await agent(['custom','ok'],'rule-fixture','m2');await run(secondModel,['custom','ok']);assert.equal(calls.get(secondModel.marker),1);report('model rule matches exact provider+model, not another provider or model');
+ let b=await agent(['custom','ok']);events=await run(b,['custom','ok']);assert.equal(calls.get(b.marker),2);
+ assert.deepEqual(await inboxSnapshot(),beforeAllow,'model allow must leave existing samples unchanged across sessions');
+ let other=await agent(['custom','ok'],'other-fixture');await run(other,['custom','ok']);assert.equal(calls.get(other.marker),1);let secondModel=await agent(['custom','ok'],'rule-fixture','m2');await run(secondModel,['custom','ok']);assert.equal(calls.get(secondModel.marker),1);report('model rule matches exact provider+model, not another provider or model');
+ assert.equal(await customCount(other),1);
+ assert.equal(await customCount(secondModel),1);
+ const beforeOverrides=await inboxSnapshot();
  await setRule(custom,'session','keep',a.agent.id);events=await run(a,['custom','ok']);assert.equal(calls.get(a.marker),1);assert.equal(kind(events),'error');const sRule=(await view()).rules.find(r=>r.scope==='session');await configure({op:'remove-error-rule',ruleId:sRule.id});events=await run(a,['custom','ok']);assert.equal(calls.get(a.marker),2);report('session keep masks wider allow; removing it restores inherited model rule');
  await removeRules();const globalRequest=await request({op:'error-rule',revision:(await view()).revision,errorId:custom.id,scope:'global',action:'allow',sessionId:a.agent.id});assert.equal(globalRequest.status,400);report('global allow cannot bypass explicit risk confirmation through the API');await setRule(custom,'global','allow',a.agent.id,true);events=await run(other,['custom','ok']);assert.equal(calls.get(other.marker),2);await setRule(custom,'model','deny',a.agent.id);events=await run(b,['custom','ok']);assert.equal(calls.get(b.marker),1);await setRule(custom,'session','allow',a.agent.id);events=await run(a,['custom','ok']);assert.equal(calls.get(a.marker),2);report('global allow, model deny and session allow resolve in declared specificity order');
+ assert.deepEqual(await inboxSnapshot(),beforeOverrides,'global and more specific overrides must not write matching failures');
  await removeRules();events=await run(a,['temporary','ok']);assert.equal(calls.get(a.marker),2);const transient=(await view(a.agent.id)).groups.find(g=>g.error.message==='Upstream service temporarily unavailable');assert.ok(transient);await setRule(transient,'model','deny',a.agent.id);events=await run(a,['temporary','ok']);assert.equal(calls.get(a.marker),1);assert.equal(kind(events),'error');await setRule(transient,'model','keep',a.agent.id);events=await run(a,['temporary','ok']);assert.equal(calls.get(a.marker),2);report('deny excludes a normally retryable SERVER signature; keep restores the original transient recovery');
  await removeRules();await setRule(custom,'model','allow',a.agent.id);events=await run(a,['different','ok']);assert.equal(calls.get(a.marker),1);assert.equal(kind(events),'error');report('allowing one PI_AI_ERROR signature never opens the entire error code');
  events=await run(a,['temporary','custom','custom']);assert.equal(calls.get(a.marker),3);assert.deepEqual(retries(events).map(e=>e.data.retry),[1,2]);assert.equal(new Set(retries(events).map(e=>e.data.retryId)).size,1);assert.equal(kind(events),'error');report('mixed native SERVER and custom PI_AI_ERROR share one finite official budget');
@@ -82,14 +105,44 @@ try{
  const beforePersist=await view();const beforeEntries=beforePersist.groups.reduce((n,g)=>n+g.count,0);await retryFiber.dispose();retryFiber=await mount(plugin,{stateFile});const resumed=await view();assert.equal(resumed.rules.length,beforePersist.rules.length);assert.equal(resumed.groups.reduce((n,g)=>n+g.count,0),beforeEntries);events=await run(a,['custom','ok']);assert.equal(calls.get(a.marker),2);report('inbox and rule configuration survive plugin reactivation');
  // Exercise the actual passive-history API with a live observed log, no Agent activation or prompt.
  const queryModule=await load('dsh-session-query');await mount(queryModule.default,{});
+ // All failures in b match the model rule; a also has failures whose rules were removed.
+ const beforeSync=await inboxSnapshot();
+ const matchedSync=await syncWithoutWrites(b,beforeSync);
+ assert.equal(matchedSync.groups.length,0);
+ report('manual history import skips matching failures without rewriting the inbox');
  const sync=await request({op:'sync-errors',sessionId:a.agent.id});assert.equal(sync.status,200,JSON.stringify(sync.value));assert.equal(calls.get(a.marker),2);const afterSync=(await view(a.agent.id)).groups.reduce((n,g)=>n+g.count,0);const again=await request({op:'sync-errors',sessionId:a.agent.id});assert.equal(again.status,200);assert.equal((await view(a.agent.id)).groups.reduce((n,g)=>n+g.count,0),afterSync);report('passive history import is idempotent and never reruns previous requests');
- await removeRules();const displayTest=await agent(['gateway-a']);events=await run(displayTest,['gateway-a','ok']);assert.equal(calls.get(displayTest.marker),2);
+ assert.equal(await customCount(a),2,'mixed history must retain only the two original custom samples');
+ await removeRules();
+ await setRule(custom,'session','keep',a.agent.id);
+ const beforeKeep=await inboxSnapshot();
+ events=await run(a,['custom','ok']);assert.equal(calls.get(a.marker),1);assert.equal(kind(events),'error');
+ assert.deepEqual(await inboxSnapshot(),beforeKeep,'an explicit keep alone suppresses recording');
+ await syncWithoutWrites(a,beforeKeep);
+ await run(b,['custom','ok']);assert.equal(calls.get(b.marker),1);assert.equal(await customCount(b),1);
+ // The same two historical failures are now out of scope. Import both without duplicating the live sample.
+ const otherSync=await request({op:'sync-errors',sessionId:b.agent.id});
+ assert.equal(otherSync.status,200,JSON.stringify(otherSync.value));
+ assert.equal(await customCount(b),3);
+ assert.equal(calls.get(b.marker),1);
+ await removeRules();
+ assert.equal(await customCount(a),2,'removing the rule itself must not change existing samples');
+ await run(a,['custom','ok']);assert.equal(calls.get(a.marker),1);assert.equal(await customCount(a),3);
+ report('session keep spares other sessions and removing the last rule resumes collection');
+ const displayTest=await agent(['gateway-a']);events=await run(displayTest,['gateway-a','ok']);assert.equal(calls.get(displayTest.marker),2);
  events=await run(displayTest,['gateway-b','ok']);assert.equal(calls.get(displayTest.marker),2);
  const familyView=await view(displayTest.agent.id),family=familyView.families.find(f=>f.error.status===502);
  assert.ok(family);assert.equal(family.count,2);assert.equal(family.variants.length,2);assert.equal(familyView.groups.filter(g=>g.error.status===502).length,2);
+ const beforeDeny=await inboxSnapshot();
  const selected=family.variants.find(g=>g.error.message.includes('connection closed before message'));assert.ok(selected);await setRule(selected,'model','deny',displayTest.agent.id);
- events=await run(displayTest,['gateway-a','ok']);assert.equal(calls.get(displayTest.marker),1);events=await run(displayTest,['gateway-b','ok']);assert.equal(calls.get(displayTest.marker),2);
+ events=await run(displayTest,['gateway-a','ok']);assert.equal(calls.get(displayTest.marker),1);
+ assert.deepEqual(await inboxSnapshot(),beforeDeny,'denying one 502 signature must preserve its original sample');
+ await syncWithoutWrites(displayTest,beforeDeny);
+ for(let i=0;i<2;i++){
+  events=await run(displayTest,['gateway-b','ok']);assert.equal(calls.get(displayTest.marker),2);
+ }
  const check=await view(displayTest.agent.id),currentFamily=check.families.find(f=>f.error.status===502);assert.equal(currentFamily.count,4);assert.equal(currentFamily.variants.find(g=>g.id===selected.id).current.action,'deny');
+ assert.equal(currentFamily.variants.find(g=>g.id===selected.id).count,1);
+ assert.equal(currentFamily.variants.find(g=>g.error.message.includes('peer closed connection')).count,3);
  assert.equal(currentFamily.variants.find(g=>g.id!==selected.id).current.action,'keep');report('deduplicated 502 display keeps per-signature decisions and exact API compatibility');
  const pending502=check.views.pending.find(f=>f.error.status===502);assert.ok(pending502);assert.equal(pending502.variants.length,1);assert.ok(check.views.configured.find(f=>f.error.status===502).variants.some(g=>g.id===selected.id));
  const configBeforeIgnore=(await request()).value,archiveCount=check.groups.reduce((n,g)=>n+g.count,0);

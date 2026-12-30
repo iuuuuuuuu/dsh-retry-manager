@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { watch, sessionInterval, sameSession, modelDraft, ruleEditor, filterInbox } from '../src/client-sync.cjs';
+import { watch, sessionInterval, sameSession, modelDraft, ruleEditor, savedEditor, filterInbox } from '../src/client-sync.cjs';
 import { errorSignature, groupId, partitionErrorEntries, groupErrors } from '../src/errors.js';
 import { ruleTarget } from '../src/rules.js';
 
@@ -225,4 +225,48 @@ test('ignored summaries remain discoverable; rule-only filters do not hide pendi
   assert.equal(filterInbox(data,'ignored',{text:'missing'}).items.length,0);
   assert.deepEqual(filterInbox(null,'rules'),{items:[],total:0,filtered:false});
   assert.deepEqual(filterInbox(null,'configured',{action:'deny'}),{items:[],total:0,filtered:true});
+});
+
+test('offline routes permit future request rules, never a forced retry for protected events', () => {
+  const group = {id:'q',provider:'old',model:'route',error:{fingerprint:'sample'},latest:{sessionId:'A'},
+    current:{canOverride:false},canAllow:true,ruleFingerprint:'quota'};
+  const rule = {scope:'global',target:'*',action:'deny',error:{fingerprint:'quota'}};
+  const editor = ruleEditor(group,[rule],undefined,'pending');
+  assert.equal(editor.canAllow,true);
+  assert.equal(editor.saved.global,'deny');
+  assert.equal(ruleEditor({...group,protected:true},[],undefined,'pending').canAllow,false);
+  assert.equal(ruleEditor({...group,canAllow:false},[],undefined,'pending').canAllow,false);
+});
+
+test('saved rule changes preserve identity and require a real target, changed value and confirmation', () => {
+  const rule = {id:'one',action:'deny',scope:'model',target:'p/m',error:{fingerprint:'f'}};
+  const info = {targets:[{scope:'model',target:'p/m',canAllow:true},{scope:'global',target:'*',canAllow:true},
+    {scope:'session',target:'a',canAllow:false}],requiresConfirmation:true};
+  const initial=savedEditor(rule,info,[rule]);
+  assert.equal(initial.action,'deny'); assert.equal(initial.canSave,false);
+  const allow=savedEditor(rule,info,[rule],{action:'allow'});
+  assert.equal(allow.canSave,true); assert.equal(allow.confirm,true);
+  assert.deepEqual(allow.input,{op:'edit-error-rule',ruleId:'one',scope:'model',target:'p/m',action:'allow',copy:false});
+  const move={scope:'global',target:'*',action:'allow',copy:true};
+  const global=savedEditor(rule,{...info,requiresConfirmation:false},[rule],move);
+  assert.equal(global.input.copy,true); assert.equal(global.confirm,true);
+  const conflict=savedEditor(rule,info,[rule,{...rule,id:'two',scope:'global',target:'*'}],move);
+  assert.equal(conflict.canSave,false); assert.equal(conflict.collision,true);
+  assert.equal(savedEditor(rule,info,[rule],{scope:'session',target:'a',action:'allow'}).canSave,false);
+  assert.equal(savedEditor(rule,info,[rule],{scope:'session',target:'b',action:'deny'}).canSave,false);
+  assert.equal(savedEditor(rule,info,[rule],{scope:'session',target:'b',action:'deny'}).missingTarget,true);
+  assert.equal(savedEditor(rule,{...info,protected:true},[rule],{action:'allow'}).canSave,false);
+});
+
+test('a saved rule is searchable by one visible related record without mixing two targets',()=>{
+  const rule={id:'r',scope:'global',target:'*',action:'deny',error:{code:'AUTH',status:403,message:'declined'}};
+  const data={rules:[rule],ruleInfo:{r:{history:[{sessionId:'A12',provider:'blue',model:'one'},
+    {sessionId:'B23',provider:'green',model:'two'}]}}};
+  const search=text=>filterInbox(data,'rules',{action:'deny',text}).items;
+  assert.deepEqual(search('403 Blue A12 one'),[rule]);
+  assert.deepEqual(search('403 blue B23'),[]);
+  assert.deepEqual(search('403 two green'),[rule]);
+  data.ruleInfo.r.history=[];
+  assert.deepEqual(search('403 blue'),[]);
+  assert.deepEqual(search('403'),[rule]);
 });

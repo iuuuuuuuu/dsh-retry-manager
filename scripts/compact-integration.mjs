@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createTestHost, llm, load, requireDsh } from './test-host.mjs';
-import { filterInbox } from '../src/client-sync.cjs';
+import { filterInbox, ruleEditor } from '../src/client-sync.cjs';
 import * as plugin from '../lib/index.js';
 import { ERROR_RETENTION_MS, errorSignature, groupId } from '../lib/errors.js';
 
@@ -19,7 +19,7 @@ try {
   process.argv[1] = requireDsh.resolve('@deepseek-ai/dsh/lib/bin.js');
   await start();
   const lookups = [];
-  let maxRetries = 5, calls = 0, register;
+  let maxRetries = 5, calls = 0, register, disconnect, overrideFailure;
   class Catalog extends llm.LlmAdapter {
     providerInfo(id) { return {id, name:id}; }
     providerRetryPolicy() {
@@ -32,11 +32,12 @@ try {
     }
     async *stream() {
       calls++;
-      yield {type:'finish', reason:{kind:'error', failure:{code:'SERVER', message:'injected failure'}}};
+      yield {type:'finish', reason:{kind:'error', failure:overrideFailure?.() ?? {code:'SERVER', message:'injected failure'}}};
     }
   }
   await mount({name:'compact-fixture', inject:['llm'], apply(child) {
     let unregister;
+    disconnect = () => unregister?.();
     register = () => {
       unregister?.();
       unregister = child.llm.registerAdapter([provider, 'other'], new Catalog());
@@ -151,6 +152,7 @@ try {
   assert.deepEqual(fromB.rules, []);
   assert.deepEqual(fromB.views.configured, []);
   assert.deepEqual((await read('?errors=1&session=' + b)).rules, all.rules);
+  await request(scopeB, {...rule,scope:'model',action:'allow',revision:all.revision}, 404);
   const modelRule = await read(session, {...rule, scope:'model', action:'deny', revision:all.revision});
   assert.equal(modelRule.sessionId, a);
   assert.deepEqual((await read(scopeB)).rules.map(rule => rule.scope), ['model']);
@@ -170,6 +172,9 @@ try {
   assert.deepEqual(filterInbox(globalRule, 'rules', {action:'allow', scope:'global'}).items.map(item => item.target), ['*']);
   assert.deepEqual(filterInbox(globalRule, 'rules', keep).items, all.rules);
   assert.deepEqual(filterInbox(otherRules, 'rules', keep).items, []);
+  assert.equal(filterInbox(globalRule,'rules',{scope:'global',text:provider+' '+a}).items.length,1);
+  assert.equal(filterInbox(otherRules,'rules',{scope:'global',text:provider+' '+a}).items.length,0);
+  assert.ok(Object.values(otherRules.ruleInfo).every(info=>info.count===0 && !info.history.length));
   assert.deepEqual(filterInbox(globalRule, 'configured', deny).items, []);
   assert.deepEqual(filterInbox(globalRule, 'configured', keep).items, all.views.configured);
   assert.deepEqual(globalRule, originalView);
@@ -244,6 +249,130 @@ try {
   assert.match(failure.collectionError, /写入失败/);
   await poll(inbox, failure, 204);
   console.log('PASS collection errors invalidate cursors even when both persisted revisions stay unchanged');
+
+  // A real request was logged under a route that has since been removed.
+  // A disconnected provider must not make the historical rule uneditable.
+  const quota = amount => ({code:'AUTH',message:
+    'Factory: Not enough quota to pre-consume for this request: ¥0.01 remaining, ¥'+amount+
+    ' required (request-id=fixture) (HTTP 403, insufficient_user_quota)'});
+  const historical = (failure, seq, boundary=true) => {
+    const error=errorSignature(failure);
+    return {id:a+':'+seq, sessionId:a, groupId:groupId(provider,model,error.fingerprint),
+      provider, model, seq, turn:1, step:1, time:Date.now(), error, boundary, outcome:'terminal'};
+  };
+  const archived = [historical(quota(1),9001), historical(quota(2),9002),
+    historical({code:'ABORTED',message:'cancelled'},9003), historical({code:'AUTH',message:'preparation'},9004,false)];
+  // Only the older attempt actually reached request recovery. Newer preparation
+  // failures displace it from the ten most recent visible occurrences.
+  const mixedFailure={code:'AUTH',message:'same setup and request failure'};
+  const mixed=Array.from({length:12},(_,i)=>historical(mixedFailure,9100+i,i===0));
+  mixed.unshift({...historical(mixedFailure,9200,false),id:b+':9200',sessionId:b});
+  const seed = JSON.parse(await readFile(inboxFile,'utf8'));
+  seed.entries = [...mixed,...archived]; seed.ignored = []; seed.revision++;
+  await writeFile(inboxFile,JSON.stringify(seed));
+  disconnect();
+  const offline = await read(scopeA);
+  const variants = offline.views.pending.flatMap(f=>f.variants);
+  const sample = variants.find(g=>g.id===archived[0].groupId);
+  assert.equal(sample.providerAvailable,false);
+  assert.equal(sample.current.canOverride,false);
+  assert.equal(sample.canAllow,true);
+  assert.equal(sample.requiresConfirmation,true);
+  assert.equal(ruleEditor(sample,offline.rules,a,'pending').canAllow,true);
+  const attempt = {op:'error-rule',scope:'model',action:'allow',sessionId:a,
+    revision:offline.revision,errorId:sample.id};
+  const mixedGroup = state => state.views.pending.flatMap(f=>f.variants).find(g=>g.id===mixed[0].groupId);
+  const same=mixedGroup(offline);
+  assert.equal(same.occurrences.length,10);
+  assert.equal(same.canAllow,true);
+  assert.equal(ruleEditor(same,offline.rules,a,'pending').canAllowFor('session'),true);
+  const both=await read(inbox);
+  const globalSample=mixedGroup(both);
+  assert.equal(globalSample.latest.sessionId,b);
+  const editor=ruleEditor(globalSample,both.rules,undefined,'pending');
+  assert.equal(editor.canAllowFor('model'),true);
+  assert.equal(editor.canAllowFor('global'),true);
+  assert.equal(editor.canAllowFor('session'),false);
+  assert.equal(mixedGroup(await read(scopeB)).canAllow,false);
+  const otherScope={...attempt,errorId:same.id,sessionId:b,confirmRisk:true};
+  await request(inbox,{...otherScope,scope:'session'},400);
+  await request(scopeB,otherScope,400);
+  console.log('PASS mixed request and setup failures retain only evidence within the selected scope');
+  await request(scopeA,attempt,400);
+  for (const entry of archived.slice(2)) {
+    const group=variants.find(g=>g.id===entry.groupId);
+    assert.equal(group.canAllow,false);
+    await request(scopeA,{...attempt,errorId:entry.groupId,confirmRisk:true},400);
+  }
+  const allowed = await read(scopeA,{...attempt,confirmRisk:true});
+  const savedQuota = allowed.rules.find(r=>r.error.code==='AUTH');
+  assert.equal(savedQuota.error.status,403);
+  assert.equal(allowed.ruleInfo[savedQuota.id].count,2);
+  assert.equal(allowed.views.pending.flatMap(f=>f.variants).some(g=>g.id===sample.id),false);
+  assert.equal(allowed.inboxRevision,offline.inboxRevision);
+  assert.equal(calls,2);
+  register();
+  const online = (await poll(scopeA,allowed)).data;
+  const current = online.views.configured.flatMap(f=>f.variants).find(g=>g.id===sample.id);
+  assert.equal(current.providerAvailable,true);
+  assert.equal(current.current.ruleId,savedQuota.id);
+  console.log('PASS inactive route allows future confirmed 403 rules but not cancellation or pre-request overrides');
+
+  const edit = (state,change={}) => ({op:'edit-error-rule',ruleId:savedQuota.id,revision:state.revision,
+    scope:'model',target:savedQuota.target,action:'deny',...change});
+  const denied = await read(scopeA,edit(online));
+  const find = state=>state.rules.find(r=>r.id===savedQuota.id);
+  assert.equal(find(denied).action,'deny'); assert.equal(find(denied).confirmedRisk,false);
+  assert.equal(find(denied).createdAt,savedQuota.createdAt);
+  assert.equal(denied.rules.length,online.rules.length);
+  await request(scopeA,edit(online),409);
+  await request(scopeA,edit(denied,{action:'allow'}),400);
+  await request(scopeA,edit(denied,{scope:'session',target:b}),400);
+  await request(scopeA,edit(denied,{ruleId:randomUUID()}),409);
+  await request(scopeA,edit(denied,{target:JSON.stringify([provider,'invented'])}),400);
+  await request(scopeA,edit(denied,{requestBoundary:true}),400);
+  const duplicated=await read(scopeA,edit(denied,{scope:'session',target:a,copy:true}));
+  const local=duplicated.rules.find(r=>r.scope==='session');
+  assert.ok(local && local.id!==savedQuota.id);
+  assert.equal(duplicated.rules.length,denied.rules.length+1);
+  await request(scopeA,edit(duplicated,{scope:'session',target:a}),409);
+  await request(scopeB,edit(duplicated,{ruleId:local.id,scope:'session',target:a}),409);
+  await request(scopeB,{op:'remove-error-rule',ruleId:local.id,revision:duplicated.revision},409);
+  const moved=await read(scopeA,edit(duplicated,{scope:'global',target:'*',action:'keep'}));
+  assert.equal(find(moved).scope,'global');
+  assert.equal(moved.rules.length,duplicated.rules.length);
+  assert.equal(filterInbox(moved,'rules',{text:'403',scope:'global',action:'keep'}).items[0].id,savedQuota.id);
+  console.log('PASS editing and copying rules keep stable identities, scoped targets and conflict protection');
+
+  const withoutSamples=JSON.parse(await readFile(inboxFile,'utf8'));
+  withoutSamples.entries=[]; withoutSamples.revision++;
+  await writeFile(inboxFile,JSON.stringify(withoutSamples));
+  const retained = await read(scopeA);
+  assert.equal(retained.ruleInfo[local.id].count,0);
+  assert.equal(retained.views.configured.length,0);
+  const permit = edit(retained,{ruleId:local.id,scope:'session',target:a,action:'allow'});
+  await request(scopeA,permit,400);
+  const restoredRule=await read(scopeA,{...permit,confirmRisk:true});
+  assert.equal(restoredRule.rules.find(r=>r.id===local.id).confirmedRisk,true);
+  assert.equal(restoredRule.ruleInfo[local.id].count,0);
+  assert.equal(restoredRule.inboxRevision,retained.inboxRevision);
+  console.log('PASS configured rules remain editable by ID after the last error sample expires');
+
+  // The next two attempts carry different pre-charge estimates. No sample is
+  // added, even by history sync, and the official one-retry budget still wins.
+  await read(session,{op:'session',sessionId:a,maxRetries:1,revision:restoredRule.revision});
+  const beforeQuota=await read(scopeA), startCalls=calls;
+  overrideFailure=()=>quota(10+calls);
+  handle.agent.followup(llm.createUserMessage({content:[{type:'text',text:'limited quota fixture'}], source:{kind:'user'}}));
+  await handle.agent.whenIdle();
+  assert.equal(calls-startCalls,2);
+  const afterQuota=await read(scopeA);
+  assert.equal(afterQuota.inboxRevision,beforeQuota.inboxRevision);
+  assert.equal(afterQuota.ruleInfo[local.id].count,0);
+  const replay=await read(scopeA,{op:'sync-errors',sessionId:a});
+  assert.equal(replay.ruleInfo[local.id].count,0);
+  assert.equal(calls-startCalls,2);
+  console.log('PASS confirmed quota rule retries with a finite budget and ignores changing amounts in live and replayed errors');
 } finally {
   process.argv[1] = previousArg;
   await handle?.dispose();

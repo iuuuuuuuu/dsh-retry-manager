@@ -10,7 +10,7 @@ export function attemptFailure(event) {
     if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') return chunk.reason.failure;
   }
 }
-export function createCollector(ctx, inbox) {
+export function createCollector(ctx, inbox, store) {
   const live = new WeakMap();
   let error = null;
   const pending = new Set();
@@ -20,6 +20,15 @@ export function createCollector(ctx, inbox) {
     pending.add(task);
     return task;
   };
+  function capture(value, record) {
+    // Keep a skipped attempt as the owner of its follow-ups, even if the rule
+    // is removed mid-step. A new attempt or a different terminal error starts fresh.
+    if (value.skipped || store?.hasErrorRule(value)) {
+      return {skipped:true, turn:value.turn, step:value.step, error:{fingerprint:value.error.fingerprint}};
+    }
+    record(value);
+    return value;
+  }
   function remember(session, event, route, previous) {
     const data = event.data;
     const failure = attemptFailure(event);
@@ -51,21 +60,21 @@ export function createCollector(ctx, inbox) {
       if (!['assistant/attempt', 'llm/retry', 'llm/retry-started', 'turn/end'].includes(event.type)) return;
       const route = session.requestHeader()?.config;
       const value = remember(session, event, route, live.get(session));
-      if (value) { live.set(session, value); write(value); }
+      if (value) live.set(session, capture(value, write));
     },
     recover(payload, decision) {
       const session = payload.agent.session;
       const value = live.get(session);
       if (!value || value.turn !== payload.turn || value.step !== payload.step) return;
       const {failure: ignored, ...facts} = decision;
-      const next = {...value, decision:facts};
-      live.set(session, next); write(next);
+      live.set(session, capture({...value, decision:facts}, write));
     },
     async sync(sessionId) {
       const query = ctx.get('sessionQuery');
       if (!query) throw new Error('当前宿主没有被动会话读取能力；仍会自动收集新错误。');
       const observation = await query.observeSession(sessionId, {projectionMode:'none'});
       const batch = [];
+      const enqueue = value => batch.push(value);
       try {
         const session = {id:sessionId}; let route, previous;
         const {events, inheritedEventCount} = observation;
@@ -79,7 +88,7 @@ export function createCollector(ctx, inbox) {
           if (event.type === 'request/header') route = event.data.header.config;
           if (event.type === 'step/start' || event.type === 'turn/start') previous = undefined;
           const value = remember(session, event, route, previous);
-          if (value) { batch.push(value); previous = value; }
+          if (value) previous = capture(value, enqueue);
         }
       } finally { observation[Symbol.dispose](); }
       try { await inbox.recordMany(batch); }

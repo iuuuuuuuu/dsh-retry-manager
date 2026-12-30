@@ -1,7 +1,7 @@
 import writeFileAtomic from 'write-file-atomic';
 import { z } from 'zod';
 import {initializeStore,createFileReader,withStorageLock} from './storage.js';
-import { errorRuleSchema } from './rules.js';
+import { errorRuleSchema, matchedRule } from './rules.js';
 import { modelKey, MAX_RETRIES, MIN_RETRY_INTERVAL_MS, MAX_RETRY_INTERVAL_MS } from './policy.js';
 const retries = z.number().int().min(0).max(MAX_RETRIES);
 const schema = z.object({version: z.literal(1), revision: z.number().int().nonnegative(), defaultMaxRetries: retries.nullable(), retryIntervalMs: z.number().int().min(MIN_RETRY_INTERVAL_MS).max(MAX_RETRY_INTERVAL_MS).multipleOf(100).nullable().default(null), models: z.record(z.string(), retries), sessions: z.record(z.string(), retries), errorRules: z.array(errorRuleSchema).max(500).default([])}).strict();
@@ -20,6 +20,9 @@ export async function createStore(file,{legacyFile}={}) {
   return {
     snapshot:()=>structuredClone(state),
     revision:()=>state.revision,
+    hasErrorRule({error, sessionId, provider, model}) {
+      return !!matchedRule(state.errorRules, error, sessionId, provider, model);
+    },
     policySnapshot(sessionId, provider, model) {
       const key = modelKey(provider,model);
       return {revision:state.revision, defaultMaxRetries:state.defaultMaxRetries, retryIntervalMs:state.retryIntervalMs,

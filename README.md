@@ -36,9 +36,10 @@
 
 ## 安装与卸载
 
-本地适配版 **0.3.1-local.4** 面向 **DSH 0.4.1-alpha.1**。上游 0.3.1 使用的请求失败事件和设置入口与此版本不兼容，不能用原版压缩包替换。
+**0.4.0** 适配 **DSH 0.4.1-alpha.1**，要求 Node.js ≥ 24.9.0。请先核对宿主版本；0.3.1 的重试事件和设置入口与该宿主不兼容。
 
-使用与宿主匹配的 Node.js，在本仓库执行 `npm ci --ignore-scripts --legacy-peer-deps` 和 `npm run build`，再通过 DSH 插件管理器添加本地目录。目录链接安装需保留该目录、依赖及构建产物。
+- **安装发行版**：从 GitHub Releases 下载 `dsh-retry-manager-0.4.0.tgz`，使用同页 `SHA256SUMS.txt` 核对校验值，然后在 DSH 插件管理器中安装本地压缩包。GitHub 自动生成的源码压缩包不含构建产物，不能代替安装包。
+- **从源码构建**：使用与宿主匹配的 Node.js，在本仓库执行 `npm ci --ignore-scripts --legacy-peer-deps` 和 `npm run build`，再通过 DSH 插件管理器添加本地目录。目录链接安装需保留该目录、依赖及构建产物。
 
 插件 bundle 会暂时禁用官方 `llm-retry` 条目，并由本插件调用**同一套官方执行器**。
 不要手工重复插入本插件，也不要同时启用原来的执行器。

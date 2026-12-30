@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <defs><linearGradient id="retry" x1="18" y1="7" x2="18" y2="29" gradientUnits="userSpaceOnUse">
+    <stop stop-color="#529EF8"/><stop offset="1" stop-color="#3953CF"/>
+  </linearGradient></defs>
+  <g stroke="url(#retry)" stroke-linecap="round" stroke-linejoin="round" stroke-width="3">
+    <path d="M27.2 14A10 10 0 1 0 28 20M27.2 7.5V14h-6.5"/>
+    <path d="M18 13v5l3 2" stroke-width="2.4"/>
+  </g>
+</svg>

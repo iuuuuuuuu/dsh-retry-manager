@@ -1,20 +1,17 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import {createRequire} from 'node:module';
-import {pathToFileURL} from 'node:url';
+import { createTestHost, llm, load, requireDsh } from './test-host.mjs';
 import {mkdtemp,readFile,writeFile,rm} from 'node:fs/promises';
-import {join,resolve} from 'node:path';
+import { join } from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import * as plugin from '../lib/index.js';
 
-if (!process.env.DSH_DIST) throw new Error('DSH_DIST must name the actual DSH installation; no stub fallback.');
-const requireDsh=createRequire(resolve(process.env.DSH_DIST));
-const load=name=>import(pathToFileURL(requireDsh.resolve('@deepseek-ai/'+name)).href);
-const [cordis,projections,sessions,agents,llm,prompt,tools,native,loop,pi]=await Promise.all(['cordis','dsh-session-projection','dsh-session','dsh-agent','dsh-llm','dsh-system-prompt','dsh-tools','dsh-tool-executor-native','dsh-agent-loop','dsh-llm-pi-ai'].map(load));
+const pi = await load('dsh-llm-pi-ai');
 const dir=await mkdtemp(join(process.env.DSH_TEST_ROOT||tmpdir(),'retry-rules-'));
 const stateFile=join(dir,'state.json'),inboxFile=join(dir,'errors.json');
-const ctx=new cordis.Context(),fibers=[],handles=[],plans=new Map(),calls=new Map(),sideEffects=new Map(),records=new Map(),passes=[];
+const { ctx, fibers, mount, start } = createTestHost();
+const handles=[],plans=new Map(),calls=new Map(),sideEffects=new Map(),records=new Map(),passes=[];
 const previousArg=process.argv[1],oldKey=process.env.DSH_ERROR_RULE_FIXTURE_KEY;
 process.argv[1]=requireDsh.resolve('@deepseek-ai/dsh/lib/bin.js');process.env.DSH_ERROR_RULE_FIXTURE_KEY='fixture-not-a-real-key';
 const secret='private-fixture-credential';
@@ -47,11 +44,10 @@ const server=http.createServer(async(req,res)=>{
 });
 const sockets=new Set();server.on('connection',s=>{sockets.add(s);s.once('close',()=>sockets.delete(s));});
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
-async function mount(plug,config){const f=ctx.plugin(plug,config);fibers.push(f);await f.await();return f;}
 const routes=new Map();let retryFiber;const emitted=[];
 const report=name=>{passes.push(name);console.log('PASS '+name)};
 try{
- await mount(projections.SessionProjectionRegistry);await mount(sessions.default);await mount(agents.default);await mount(llm.default);await mount(prompt.default,{});await mount(tools.ToolsService);await mount(native);await mount(loop.AgentLoop,{agents:[]});
+ await start();
  const base={api:'openai-responses',baseURL:'http://127.0.0.1:'+server.address().port+'/v1',apiKeyEnv:'DSH_ERROR_RULE_FIXTURE_KEY',models:[{id:'m',contextWindow:1000000,maxTokens:1000},{id:'m2',contextWindow:1000000,maxTokens:1000}],retryPolicy:{mode:'normal',maxRetries:3,backoff:{initialDelayMs:100,maxDelayMs:100,jitterRatio:0}}};
  await mount(pi,{providers:{'rule-fixture':base,'other-fixture':base}});
  ctx.provide('connection');ctx.set('connection',{fetch:{register:route=>{routes.set(route.path,route);return()=>routes.delete(route.path)}}});

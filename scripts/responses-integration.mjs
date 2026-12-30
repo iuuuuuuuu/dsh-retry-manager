@@ -1,21 +1,15 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { createTestHost, llm, load } from './test-host.mjs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createStore } from '../lib/state.js';
 import { installExecutor } from '../lib/retry.js';
 
-if (!process.env.DSH_DIST) throw new Error('DSH_DIST must point to a real DSH package.json or lib/bin.js. No stub fallback.');
-const requireDsh = createRequire(resolve(process.env.DSH_DIST));
-const load = name => import(pathToFileURL(requireDsh.resolve('@deepseek-ai/' + name)).href);
-const [cordis, projections, sessions, agents, llm, prompt, tools, native, loop, pi, official] = await Promise.all([
-  'cordis', 'dsh-session-projection', 'dsh-session', 'dsh-agent', 'dsh-llm', 'dsh-system-prompt', 'dsh-tools',
-  'dsh-tool-executor-native', 'dsh-agent-loop', 'dsh-llm-pi-ai', 'dsh-llm-retry'
-].map(load));
+const pi = await load('dsh-llm-pi-ai');
+const official = await load('dsh-llm-retry');
 const plans = new Map();
 const captures = new Map();
 const sideEffects = new Map();
@@ -99,22 +93,14 @@ await new Promise((resolve, reject) => { server.once('error', reject); server.li
 const address = server.address();
 assert.ok(address && typeof address === 'object');
 const dir = await mkdtemp(join(process.env.DSH_TEST_ROOT || tmpdir(), 'retry-responses-'));
-const ctx = new cordis.Context();
-const fibers = [], handles = [], passed = [];
+const { ctx, fibers, mount, start } = createTestHost();
+const handles = [], passed = [];
 const credentialName = 'DSH_RETRY_LOCAL_FIXTURE_KEY';
 const previousCredential = process.env[credentialName];
 process.env[credentialName] = 'fixture-not-a-real-key';
-async function mount(plugin, config) { const fiber = ctx.plugin(plugin, config); fibers.push(fiber); await fiber.await(); return fiber; }
 const pass = message => { passed.push(message); console.log('PASS ' + message); };
 try {
-  await mount(projections.SessionProjectionRegistry);
-  await mount(sessions.default);
-  await mount(agents.default);
-  await mount(llm.default);
-  await mount(prompt.default, {});
-  await mount(tools.ToolsService);
-  await mount(native);
-  await mount(loop.AgentLoop, {agents:[]});
+  await start();
   const baseProfile = {api:'openai-responses',baseURL:'http://127.0.0.1:'+address.port+'/v1',apiKeyEnv:credentialName,
     models:[{id:'fixture-model',contextWindow:1000000,maxTokens:1000}],retryPolicy:{mode:'normal',maxRetries:100,backoff:{initialDelayMs:100,maxDelayMs:100,jitterRatio:0}}};
   await mount(pi, {providers:{'local-fixture':baseProfile,'no-server-fixture':{...baseProfile,retryPolicy:{...baseProfile.retryPolicy,retryableCodes:['TIMEOUT']}}}});

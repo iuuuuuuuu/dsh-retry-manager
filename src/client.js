@@ -1,25 +1,28 @@
 const React = require('react');
-const { Menu, MenuItemButton, Modal, IconChevronDownOutlineRegular, IconSearchOutlineRegular } = require('@deepseek-ai/dsh-client-ui-primitives');
 const h = React.createElement;
-const { useState, useEffect, useCallback, useRef, useId } = React;
+const { useState, useLayoutEffect, useEffect, useCallback, useRef, useId } = React;
 const API = new URL('api/dsh-retry-manager', document.baseURI).pathname;
 const SOURCE = {session: '本对话', model: '模型默认', default: '全局默认', provider: '提供商默认'};
 const CSS = `
 .drm-panel{font-family:inherit;font-size:13px;line-height:1.6;color:var(--dsw-alias-label-primary);box-sizing:border-box}
 .drm-panel *,.drm-select-menu *{box-sizing:border-box}.drm-panel h2{font-size:18px;line-height:1.4;margin:0 0 6px;font-weight:650}.drm-panel h3{font-size:14px;margin:0 0 4px;font-weight:600}.drm-panel p{margin:6px 0 12px}
-.drm-heading,.drm-row,.drm-rule{display:flex;align-items:center;justify-content:space-between;gap:16px}.drm-heading{align-items:flex-start;margin-bottom:20px}.drm-muted,.drm-foot,.drm-model small{color:var(--dsw-alias-label-tertiary)}.drm-foot{font-size:12px;margin-top:20px!important}.drm-tag{font-size:11px;border:1px solid var(--dsw-alias-border-l2);padding:3px 8px;border-radius:20px;white-space:nowrap}
-.drm-note{padding:12px 14px;background:var(--dsw-alias-bg-module-platform);border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);margin:14px 0 18px}.drm-card{border:1px solid var(--dsw-alias-border-l2);padding:18px;border-radius:var(--dsw-radius-lg);margin:16px 0}
-.drm-panel button,.drm-panel input{font:inherit;color:inherit;background:var(--dsw-alias-bg-module-platform);border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);min-height:36px;padding:6px 10px;max-width:100%}.drm-panel button{cursor:pointer;white-space:nowrap}.drm-panel button:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}.drm-panel button:disabled,.drm-panel input:disabled{opacity:.5;cursor:not-allowed}.drm-panel input:focus-visible,.drm-panel button:focus-visible,.drm-select-search input:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
-.drm-card>.drm-row{flex-wrap:wrap}.drm-card>.drm-row>div{flex:1 1 200px}.drm-global{flex:1 1 100%;min-width:0}.drm-inherit{display:flex;align-items:center;gap:8px;margin-bottom:10px}.drm-panel .drm-inherit input{min-height:0;width:15px;height:15px;padding:0;accent-color:var(--dsw-alias-state-business-primary)}.drm-global-controls{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap}.drm-global-controls label{display:flex;align-items:center;gap:8px}.drm-global-controls input{width:90px}.drm-interval{margin:14px 0;padding:12px 0;border-top:1px solid var(--dsw-alias-border-l2);border-bottom:1px solid var(--dsw-alias-border-l2)}.drm-interval>.drm-muted,.drm-global>.drm-muted{font-size:12px;margin:10px 0 4px}.drm-primary{background:var(--dsw-alias-state-business-primary)!important;color:var(--dsw-palette-white,#fff)!important;border-color:transparent!important}
-.drm-add{display:grid;grid-template-columns:minmax(130px,1fr) minmax(140px,1.3fr) 100px auto;align-items:end;gap:10px;border-top:1px solid var(--dsw-alias-border-l2);padding-top:16px;margin-top:16px}.drm-add label{display:flex;flex-direction:column;gap:6px;font-size:12px;min-width:0}.drm-add input{width:100%}.drm-rule{padding:10px 0;border-bottom:1px solid var(--dsw-alias-border-l2)}.drm-rule:last-child{border-bottom:0}.drm-model{min-width:0;overflow-wrap:anywhere}.drm-model strong,.drm-model small{display:block}.drm-model small{font-size:12px}.drm-empty{padding:12px 0;color:var(--dsw-alias-label-tertiary)}.drm-error{color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-interactive-bg-hover-danger);padding:10px;border-radius:var(--dsw-radius-md)}
-.drm-select{display:inline-flex;min-width:0;max-width:100%}.drm-select-count{flex:none;min-width:150px}.drm-add .drm-select{display:flex;width:100%}.drm-panel .drm-select-trigger{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-width:0;text-align:left;transition:background 120ms,border-color 120ms}.drm-select-trigger[aria-expanded=true]{border-color:var(--dsw-alias-state-business-primary);background:var(--dsw-alias-interactive-bg-hover)}.drm-select-label{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.drm-select-placeholder{color:var(--dsw-alias-label-tertiary)}.drm-select-chevron{flex:none;color:var(--dsw-alias-label-tertiary);transition:transform 120ms}.drm-select-trigger[aria-expanded=true] .drm-select-chevron{transform:rotate(180deg)}
-.drm-select-menu{font-family:inherit;color:var(--dsw-alias-label-primary);min-width:min(240px,calc(100vw - 24px));max-width:min(420px,calc(100vw - 24px));max-height:min(380px,calc(100dvh - 32px))}.drm-select-menu>.drm-select-content{min-height:0}.drm-select-content{display:flex;flex-direction:column;min-height:0}.drm-select-search{display:flex;align-items:center;gap:8px;padding:8px 8px 10px;flex:none;border-bottom:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-tertiary)}.drm-select-search svg{flex:none}.drm-select-search input{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-module-platform);border:0;border-radius:var(--dsw-radius-md);padding:7px 9px;width:100%;min-width:0;line-height:20px}.drm-select-search input::placeholder{color:var(--dsw-alias-label-tertiary)}.drm-select-options{overflow-y:auto;min-height:0;max-height:min(260px,calc(100dvh - 180px));padding:4px 0;overscroll-behavior:contain}.drm-select-item{display:flex;flex-direction:column;gap:1px;min-width:0}.drm-select-item>span,.drm-select-item>small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.drm-select-item>small{font-size:11px;color:var(--dsw-alias-label-tertiary)}.drm-select-summary{flex:none;padding:6px 8px 4px;border-top:1px solid var(--dsw-alias-border-l2);font-size:11px;line-height:18px;color:var(--dsw-alias-label-tertiary)}.drm-select-empty{margin:0;padding:18px 10px;font-size:13px;color:var(--dsw-alias-label-tertiary)}
-.drm-trigger{font-family:inherit;font-size:12px;line-height:1.4;background:transparent;color:inherit;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);padding:4px 8px;cursor:pointer;white-space:nowrap}.drm-trigger:hover{background:var(--dsw-alias-interactive-bg-hover)}.drm-session-modal{width:490px;max-width:calc(100vw - 32px)}.drm-session-body{min-width:0}
+.drm-heading,.drm-row,.drm-rule{display:flex;align-items:center;justify-content:space-between;gap:16px}.drm-heading{align-items:flex-start;margin-bottom:20px}.drm-muted,.drm-foot,.drm-model small{color:var(--dsw-alias-label-secondary)}.drm-foot{font-size:12px;margin-top:20px!important}.drm-tag{font-size:11px;border:1px solid var(--dsw-alias-border-l2);padding:3px 8px;border-radius:20px;white-space:nowrap}
+.drm-note{padding:12px 14px;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;margin:14px 0 18px}.drm-card{border:1px solid var(--dsw-alias-border-l2);padding:18px;border-radius:12px;margin:16px 0}
+.drm-panel button,.drm-panel input{font:inherit;color:inherit;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;min-height:36px;padding:6px 10px;max-width:100%}.drm-panel button{cursor:pointer;white-space:nowrap}.drm-panel button:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}.drm-panel button:disabled,.drm-panel input:disabled{opacity:.5;cursor:not-allowed}.drm-panel input:focus-visible,.drm-panel button:focus-visible,.drm-select-search input:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+.drm-card>.drm-row{flex-wrap:wrap}.drm-card>.drm-row>div{flex:1 1 200px}.drm-global{flex:1 1 100%;min-width:0}.drm-inherit{display:flex;align-items:center;gap:8px;margin-bottom:10px}.drm-panel .drm-inherit input{min-height:0;width:15px;height:15px;padding:0;accent-color:var(--dsw-alias-brand-primary)}.drm-global-controls{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap}.drm-global-controls label{display:flex;align-items:center;gap:8px}.drm-global-controls input{width:90px}.drm-interval{margin:14px 0;padding:12px 0;border-top:1px solid var(--dsw-alias-border-l2);border-bottom:1px solid var(--dsw-alias-border-l2)}.drm-interval>.drm-muted,.drm-global>.drm-muted{font-size:12px;margin:10px 0 4px}.drm-primary{background:var(--dsw-alias-label-primary)!important;color:var(--dsw-alias-bg-base)!important;border-color:transparent!important}
+.drm-add{display:grid;grid-template-columns:minmax(130px,1fr) minmax(140px,1.3fr) 100px auto;align-items:end;gap:10px;border-top:1px solid var(--dsw-alias-border-l2);padding-top:16px;margin-top:16px}.drm-add label,.drm-add>.drm-field{display:flex;flex-direction:column;gap:6px;font-size:12px;min-width:0}.drm-add input{width:100%}.drm-rule{padding:10px 0;border-bottom:1px solid var(--dsw-alias-border-l2)}.drm-rule:last-child{border-bottom:0}.drm-model{min-width:0;overflow-wrap:anywhere}.drm-model strong,.drm-model small{display:block}.drm-model small{font-size:12px}.drm-empty{padding:12px 0;color:var(--dsw-alias-label-secondary)}.drm-error{color:var(--dsw-alias-state-error-primary);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);padding:10px;border-radius:8px}
+.drm-select{display:inline-flex;min-width:0;max-width:100%}.drm-select-count{flex:none;min-width:150px}.drm-add .drm-select{display:flex;width:100%}.drm-panel .drm-select-trigger{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-width:0;text-align:left;transition:background 120ms,border-color 120ms}.drm-select-trigger[aria-expanded=true]{border-color:var(--dsw-alias-brand-primary);background:var(--dsw-alias-bg-layer-2)}.drm-select-label{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.drm-select-placeholder{color:var(--dsw-alias-label-secondary)}.drm-select-chevron{flex:none;color:var(--dsw-alias-label-secondary);transition:transform 120ms}.drm-select-trigger[aria-expanded=true] .drm-select-chevron{transform:rotate(180deg)}
+.drm-select-menu{font-family:inherit;color:var(--dsw-alias-label-primary);min-width:min(240px,calc(100vw - 24px));max-width:min(420px,calc(100vw - 24px));max-height:min(380px,calc(100dvh - 32px))}.drm-select-menu>.drm-select-content{min-height:0}.drm-select-content{display:flex;flex-direction:column;min-height:0}.drm-select-search{display:flex;align-items:center;gap:8px;padding:8px 8px 10px;flex:none;border-bottom:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary)}.drm-select-search input{font:inherit;font-size:13px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1);border:0;border-radius:8px;padding:7px 9px;width:100%;min-width:0;line-height:20px}.drm-select-search input::placeholder{color:var(--dsw-alias-label-secondary)}.drm-select-options{overflow-y:auto;min-height:0;max-height:min(260px,calc(100dvh - 180px));padding:4px 0;overscroll-behavior:contain}.drm-select-item{display:flex;flex-direction:column;gap:1px;min-width:0}.drm-select-item>span,.drm-select-item>small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.drm-select-item>small{font-size:11px;color:var(--dsw-alias-label-secondary)}.drm-select-summary{flex:none;padding:6px 8px 4px;border-top:1px solid var(--dsw-alias-border-l2);font-size:11px;line-height:18px;color:var(--dsw-alias-label-secondary)}.drm-select-empty{margin:0;padding:18px 10px;font-size:13px;color:var(--dsw-alias-label-secondary)}
+.drm-trigger{-webkit-app-region:no-drag;font-family:inherit;font-size:12px;line-height:1.4;background:transparent;color:inherit;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:4px 8px;cursor:pointer;white-space:nowrap}.drm-trigger:hover{background:var(--dsw-alias-bg-layer-2)}.drm-session-modal{width:490px;max-width:calc(100vw - 32px)}.drm-session-body{min-width:0}
+.drm-dialog,.drm-select-menu{box-sizing:border-box;white-space:normal;text-align:left;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);box-shadow:0 8px 28px color-mix(in srgb,var(--dsw-alias-label-primary) 14%,transparent);-webkit-app-region:no-drag}
+.drm-dialog{margin:auto;inset:0;padding:0;max-height:calc(100dvh - 48px);border-radius:14px;overflow:hidden}.drm-dialog[open]{display:flex;flex-direction:column}.drm-dialog::backdrop{background:color-mix(in srgb,var(--dsw-alias-label-primary) 24%,transparent)}
+.drm-dialog-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 20px 8px;flex:none;font-size:16px}.drm-dialog-content{padding:8px 20px 20px;min-height:0;overflow:auto;overscroll-behavior:contain}.drm-dialog-header .drm-close{cursor:pointer;background:transparent;border:none;border-radius:8px;font-size:20px;line-height:1;color:var(--dsw-alias-label-secondary);padding:0;width:30px;min-height:30px}.drm-dialog-header .drm-close:hover{background:var(--dsw-alias-bg-layer-2)}
+.drm-select-menu{position:fixed;inset:auto;margin:0;padding:6px;border-radius:12px;font-size:13px;line-height:1.5;overflow:hidden}.drm-select-menu:popover-open{display:flex;flex-direction:column}.drm-select-menu .drm-select-item{width:100%;padding:7px 10px;border-radius:6px;cursor:pointer;color:var(--dsw-alias-label-primary)}.drm-select-item[aria-selected=true]{font-weight:600;color:var(--dsw-alias-brand-primary)}.drm-select-item:hover,.drm-select-item[data-active=true]{background:var(--dsw-alias-bg-layer-2)}
 @media(max-width:800px){.drm-add{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.drm-row{flex-wrap:wrap}.drm-card{padding:14px}}@media(max-width:420px){.drm-add{grid-template-columns:minmax(0,1fr)}.drm-rule{flex-wrap:wrap}.drm-rule .drm-select{width:100%}.drm-session-body>.drm-row{align-items:stretch;flex-direction:column}.drm-session-body .drm-select{width:100%}}
 
-.drm-errors{margin-top:20px}.drm-error-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:12px 0}.drm-error-toolbar input{min-width:180px;flex:1}.drm-error-card{border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-lg);padding:14px;margin:12px 0;min-width:0}.drm-error-card h4{font-size:13px;margin:0;overflow-wrap:anywhere}.drm-error-message{font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--dsw-alias-bg-module-platform);padding:10px;border-radius:var(--dsw-radius-md);margin:10px 0;max-height:150px;overflow:auto}.drm-error-meta{display:flex;gap:6px 12px;flex-wrap:wrap;color:var(--dsw-alias-label-tertiary);font-size:12px;margin:7px 0}.drm-error-actions{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:8px;align-items:end}.drm-error-actions>label{display:flex;flex-direction:column;gap:5px;min-width:0;font-size:12px}.drm-error-actions .drm-select{width:100%}.drm-rule-list{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--dsw-alias-border-l2)}.drm-rule-list>div{min-width:0;overflow-wrap:anywhere}.drm-rule-list strong{display:block}.drm-error-history{margin-top:10px;font-size:12px}.drm-error-history summary{cursor:pointer;color:var(--dsw-alias-label-secondary)}.drm-error-history ol{padding-left:20px}.drm-error-history li{margin:8px 0;overflow-wrap:anywhere}.drm-warning{padding:10px;background:var(--dsw-alias-bg-module-platform);border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);color:var(--dsw-alias-state-warn-label)}.drm-confirm{max-width:520px}.drm-confirm-body{min-width:0}.drm-confirm-body button{margin:10px 8px 0 0}.drm-inbox-modal{width:780px;max-width:calc(100vw - 24px)}.drm-error-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 16px}.drm-error-tabs button[aria-pressed=true]{background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-state-business-primary)}
+.drm-errors{margin-top:20px}.drm-error-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:12px 0}.drm-error-toolbar input{min-width:180px;flex:1}.drm-error-card{border:1px solid var(--dsw-alias-border-l2);border-radius:12px;padding:14px;margin:12px 0;min-width:0}.drm-error-card h4{font-size:13px;margin:0;overflow-wrap:anywhere}.drm-error-message{font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--dsw-alias-bg-layer-1);padding:10px;border-radius:8px;margin:10px 0;max-height:150px;overflow:auto}.drm-error-meta{display:flex;gap:6px 12px;flex-wrap:wrap;color:var(--dsw-alias-label-secondary);font-size:12px;margin:7px 0}.drm-error-actions{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:8px;align-items:end}.drm-error-actions>.drm-field{display:flex;flex-direction:column;gap:5px;min-width:0;font-size:12px}.drm-error-actions .drm-select{width:100%}.drm-rule-list{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--dsw-alias-border-l2)}.drm-rule-list>div{min-width:0;overflow-wrap:anywhere}.drm-rule-list strong{display:block}.drm-error-history{margin-top:10px;font-size:12px}.drm-error-history summary{cursor:pointer;color:var(--dsw-alias-label-secondary)}.drm-error-history ol{padding-left:20px}.drm-error-history li{margin:8px 0;overflow-wrap:anywhere}.drm-warning{padding:10px;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;color:var(--dsw-alias-state-warn-primary)}.drm-confirm{width:520px;max-width:calc(100vw - 24px)}.drm-confirm-body{min-width:0}.drm-confirm-body button{margin:10px 8px 0 0}.drm-inbox-modal{width:780px;max-width:calc(100vw - 24px)}.drm-error-tabs{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 16px}.drm-error-tabs button[aria-pressed=true]{background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-brand-primary)}
 @media(max-width:640px){.drm-error-actions{grid-template-columns:minmax(0,1fr)}.drm-error-actions>button{width:100%}.drm-rule-list{flex-wrap:wrap}}
-.drm-inbox-modal{max-height:calc(100dvh - max(24px,var(--dsh-frame-overlay-top,24px)) - 24px);max-height:min(900px,calc(100dvh - max(24px,var(--dsh-frame-overlay-top,24px)) - 24px))}.drm-inbox-content{min-height:0;overflow:hidden;flex:1 1 auto}.drm-inbox-content>:first-child{flex-shrink:0}.drm-inbox-content>:last-child{min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}.drm-inbox-list{max-height:min(600px,56dvh);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:0 4px}.drm-inbox-list>:first-child{margin-top:0}.drm-inbox-content .drm-inbox-list{max-height:none;overflow:visible;padding:0}.drm-inbox-pages{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:12px 0;font-size:12px;color:var(--dsw-alias-label-secondary)}.drm-inbox-pages>div{display:flex;gap:8px}.drm-error-variant{display:flex;flex-direction:column;gap:6px;margin:10px 0;font-size:12px;min-width:0}.drm-error-variant>.drm-select{width:100%}.drm-inbox-content .drm-errors{margin-top:0}
+.drm-inbox-modal{max-height:calc(100dvh - max(24px,var(--dsh-frame-overlay-top,24px)) - 24px);max-height:min(900px,calc(100dvh - max(24px,var(--dsh-frame-overlay-top,24px)) - 24px))}.drm-inbox-content{min-height:0;flex:1 1 auto;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}.drm-inbox-list{max-height:min(600px,56dvh);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:0 4px}.drm-inbox-list>:first-child{margin-top:0}.drm-inbox-content .drm-inbox-list{max-height:none;overflow:visible;padding:0}.drm-inbox-pages{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:12px 0;font-size:12px;color:var(--dsw-alias-label-secondary)}.drm-inbox-pages>div{display:flex;gap:8px}.drm-error-variant{display:flex;flex-direction:column;gap:6px;margin:10px 0;font-size:12px;min-width:0}.drm-error-variant>.drm-select{width:100%}.drm-inbox-content .drm-errors{margin-top:0}
 @media(prefers-reduced-motion:reduce){.drm-select-chevron,.drm-select-trigger{transition:none}}
 `;
 
@@ -54,35 +57,70 @@ function useData(sessionId) {
   return {data, error, busy, save, refresh};
 }
 function ErrorText({text}) { return text ? h('p', {className: 'drm-error', role: 'alert'}, text) : null; }
-// Reuse DSH's Menu surface, positioning, navigation and focus return.
+// Keep dialogs inside the owning slot; the browser manages focus and the top layer.
+function Modal({open, onClose, title, closeLabel, className, contentClassName = '', children}) {
+  const ref = useRef(null);
+  const titleId = useId();
+  useLayoutEffect(() => {
+    if (!open) return;
+    const dialog = ref.current;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [open]);
+  return h('dialog', {ref, className:'drm-dialog '+className, 'aria-labelledby':titleId,
+    onCancel:event => { event.stopPropagation(); event.preventDefault(); onClose(); },
+    onKeyDown:event => event.stopPropagation(),
+    onClick:event => { if (event.target === event.currentTarget) onClose(); }},
+    h('div', {className:'drm-dialog-header'}, h('strong', {id:titleId}, title),
+      h('button', {type:'button', className:'drm-close', 'aria-label':closeLabel, onClick:onClose}, '×')),
+    h('div', {className:'drm-dialog-content '+contentClassName}, open ? children : null));
+}
+
 function SearchableSelect({value, options, onChange, disabled, label, placeholder, allowCustom = false, count = false}) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const searchRef = useRef(null);
   const triggerRef = useRef(null);
-  const [anchor, setAnchor] = useState(null);
+  const menuRef = useRef(null);
+  const listRef = useRef(null);
+  const [active, setActive] = useState(0);
   const restoreAfterSelection = useRef(false);
   const id = useId();
-  const current = options.find(option => option.value === value);
+  const selectedIndex = options.findIndex(option => option.value === value);
+  const current = options[selectedIndex];
   const words = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const matches = options.filter(option => words.every(word => (option.label + ' ' + option.value).toLocaleLowerCase().includes(word)));
   const custom = allowCustom && query.trim() && !options.some(option => option.value === query.trim());
+  if (custom) matches.push({value:query.trim(), label:'使用自定义 ID'});
+  const index = Math.min(active, matches.length - 1);
   const position = useCallback(() => {
-    const rect = triggerRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const above = innerHeight - rect.bottom < 400 && rect.top > innerHeight - rect.bottom;
-    setAnchor({x:rect.left, y:above ? rect.top : rect.bottom, side:above ? 'top' : 'bottom'});
+    const rect = triggerRef.current.getBoundingClientRect();
+    const menu = menuRef.current;
+    const win = menu.ownerDocument.defaultView;
+    const above = win.innerHeight - rect.bottom < 400 && rect.top > win.innerHeight - rect.bottom;
+    const room = above ? rect.top : win.innerHeight - rect.bottom;
+    const width = Math.min(420, win.innerWidth - 24, Math.max(280, rect.width));
+    menu.style.width = width+'px';
+    menu.style.maxHeight = Math.max(0, Math.min(380, room - 16))+'px';
+    menu.style.left = Math.max(12, Math.min(rect.left, win.innerWidth - width - 12))+'px';
+    menu.style.top = above ? 'auto' : (rect.bottom + 4)+'px';
+    menu.style.bottom = above ? (win.innerHeight - rect.top + 4)+'px' : 'auto';
   }, []);
-  useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
-    // A viewport anchor avoids CSS-anchor double scroll compensation inside Settings.
-    const moved = event => { if (event.type === 'resize' || event.target === document || event.target?.contains?.(triggerRef.current)) position(); };
-    document.addEventListener('scroll', moved, true);
-    window.addEventListener('resize', moved);
-    return () => { document.removeEventListener('scroll', moved, true); window.removeEventListener('resize', moved); };
-  }, [open, position]);
-  useEffect(() => { if (open) searchRef.current?.focus({preventScroll:true}); }, [open]);
+    const menu = menuRef.current;
+    if (disabled) { menu.hidePopover(); return; }
+    const win = menu.ownerDocument.defaultView;
+    position();
+    searchRef.current.focus({preventScroll:true});
+    const moved = event => { if (event.target.contains?.(triggerRef.current)) position(); };
+    menu.ownerDocument.addEventListener('scroll', moved, true);
+    win.addEventListener('resize', position);
+    return () => { menu.ownerDocument.removeEventListener('scroll', moved, true); win.removeEventListener('resize', position); };
+  }, [open, disabled, position]);
+  useLayoutEffect(() => {
+    if (open) listRef.current.children[index]?.scrollIntoView({block:'nearest'});
+  }, [open, index, query]);
   useEffect(() => {
     if (!open && !disabled && restoreAfterSelection.current) {
       restoreAfterSelection.current = false;
@@ -91,35 +129,46 @@ function SearchableSelect({value, options, onChange, disabled, label, placeholde
   }, [open, disabled]);
   const choose = selected => {
     restoreAfterSelection.current = true;
-    setOpen(false);
+    menuRef.current.hidePopover();
     triggerRef.current?.focus({preventScroll:true});
-    onChange(selected);
+    if (selected !== value) onChange(selected);
   };
-  return h('span', {className:'drm-select' + (count ? ' drm-select-count' : '')},
-    h('button', {ref:triggerRef, type:'button', className:'drm-select-trigger', disabled, 'aria-label':label, 'aria-haspopup':'menu', 'aria-expanded':open,
-      title:current?.label || value || placeholder, onClick:() => { setQuery(''); position(); setOpen(!open); }},
+  const keyDown = event => {
+    event.stopPropagation();
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Tab') { menuRef.current.hidePopover(); return; }
+    if (!['ArrowDown','ArrowUp','Enter'].includes(event.key)) return;
+    event.preventDefault();
+    if (index < 0 || disabled) return;
+    if (event.key === 'Enter') choose(matches[index].value);
+    else setActive((index + (event.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length);
+  };
+  return h('div', {className:'drm-select' + (count ? ' drm-select-count' : '')},
+    h('button', {ref:triggerRef, type:'button', className:'drm-select-trigger', disabled, 'aria-label':label, 'aria-haspopup':'listbox', 'aria-expanded':open,
+      title:current?.label || value || placeholder, popoverTarget:id+'-menu'},
       h('span', {className:'drm-select-label' + (!current && !value ? ' drm-select-placeholder' : '')}, current?.label || value || placeholder),
-      h(IconChevronDownOutlineRegular, {size:14, className:'drm-select-chevron', 'aria-hidden':true})),
-    h(Menu, {open, onClose:() => setOpen(false), portal:true, anchor:null, anchorPoint:anchor, side:anchor?.side,
-      returnFocus:() => triggerRef.current, isExternalTrigger:node => triggerRef.current?.contains(node) === true, listClassName:'drm-select-menu'},
+      h('span', {className:'drm-select-chevron', 'aria-hidden':true}, '▾')),
+    h('div', {ref:menuRef, id:id+'-menu', popover:'auto', className:'drm-select-menu',
+      onBeforeToggle:event => { if (event.nativeEvent.newState === 'open') {
+        setQuery(''); setActive(Math.max(0, selectedIndex)); position();
+      } },
+      onToggle:event => setOpen(event.nativeEvent.newState === 'open')},
     h('div', {className:'drm-select-content'},
-      h('div', {className:'drm-select-search'}, h(IconSearchOutlineRegular, {size:16, 'aria-hidden':true}),
-        h('input', {ref:searchRef, role:'searchbox', 'aria-label':label+'筛选', 'aria-controls':id, autoComplete:'off',
-          placeholder:allowCustom ? '筛选名称 / ID，或输入自定义 ID' : '输入次数或关键词筛选', value:query, maxLength:allowCustom ? 240 : 80,
-          onChange:event => setQuery(event.target.value), onKeyDown:event => {
-            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-            if (['Home','End','ArrowLeft','ArrowRight'].includes(event.key)) event.stopPropagation();
-            if (event.key === 'Enter') {
-              event.preventDefault(); event.stopPropagation();
-              if (matches.length) choose(matches[0].value); else if (custom) choose(query.trim());
-            }
-          }})),
-      h('div', {id, className:'drm-select-options', 'aria-label':label+'候选项'},
-        ...matches.map(option => h(MenuItemButton, {key:'option:'+option.value, selected:option.value===value, disabled, onSelect:() => choose(option.value), title:option.label+' · '+option.value},
-          h('span', {className:'drm-select-item'}, h('span', null, option.label), option.label!==option.value && allowCustom ? h('small', null, option.value) : null))),
-        custom ? h(MenuItemButton, {key:'custom', disabled, onSelect:() => choose(query.trim())}, h('span', {className:'drm-select-item'}, h('span', null, '使用自定义 ID'), h('small', null, query.trim()))) : null,
-        !matches.length && !custom ? h('p', {className:'drm-select-empty', role:'status'}, options.length ? '没有匹配项，换个关键词试试' : '目录暂无候选项，可输入自定义 ID') : null),
-      h('div', {className:'drm-select-summary', role:'status', 'aria-live':'polite'}, '匹配 '+matches.length+' 项'+(allowCustom ? ' · 支持手动填写 ID' : ' · ↑↓ 选择，Enter 确认')))));
+      h('div', {className:'drm-select-search'},
+        h('input', {ref:searchRef, role:'combobox', 'aria-label':label+'筛选', 'aria-controls':id, autoComplete:'off',
+          'aria-expanded':open, 'aria-autocomplete':'list', 'aria-activedescendant':index<0 ? undefined : id+'-'+index,
+          placeholder:allowCustom ? '筛选名称 / ID，或输入自定义 ID' : '输入关键词筛选', value:query, maxLength:allowCustom ? 240 : 80,
+          onChange:event => {
+            const text = event.target.value;
+            setQuery(text); setActive(text.trim() ? 0 : Math.max(0, selectedIndex));
+          }, onKeyDown:keyDown})),
+      h('div', {id, ref:listRef, role:'listbox', className:'drm-select-options', 'aria-label':label+'候选项'},
+        open && matches.map((option,i) => h('div', {key:option.value, role:'option', id:id+'-'+i, 'aria-selected':option.value===value,
+          'data-active':index===i, className:'drm-select-item', title:option.label+' · '+option.value,
+          onMouseDown:event => event.preventDefault(), onClick:() => { if (!disabled) choose(option.value); }},
+          h('span', null, option.label), option.label!==option.value && allowCustom ? h('small', null, option.value) : null)),
+        !matches.length ? h('p', {className:'drm-select-empty', role:'status'}, options.length ? '没有匹配项，换个关键词试试' : '目录暂无候选项，可输入自定义 ID') : null),
+      h('div', {className:'drm-select-summary', role:'status', 'aria-live':'polite'}, '匹配 '+(matches.length - (custom ? 1 : 0))+' 项'+(allowCustom ? ' · 支持手动填写 ID' : ' · ↑↓ 选择，Enter 确认')))));
 }
 function RetrySelect({value, onChange, disabled, label, inherit = '继承上级设置'}) {
   const options = [{value:'inherit', label:inherit}, ...Array.from({length:101}, (_, n) => ({value:String(n), label:n===0 ? '关闭重试（0 次）' : n+' 次重试'}))];
@@ -173,6 +222,7 @@ function SettingsCard() {
   }, []);
   const providers = [...new Map(catalog.map(x => [x.provider, {value:x.provider, label:x.providerName || x.provider}])).values()];
   return h('section', {className: 'drm-panel', 'data-testid': 'retry-settings'},
+    h('style', null, CSS),
     h('div', {className:'drm-heading'}, h('div', null, h('h2', null, '模型请求重试'), h('p', {className:'drm-muted'}, '网络中断时自动重试失败步骤，不重放已执行的工具。')), h('span', {className:'drm-tag'}, 'Retry Manager')),
     h('div', {className:'drm-note'}, '优先级：当前对话 ＞ 模型 ＞ 全局 ＞ 提供商。设置 3 次，表示首次失败后最多再请求 3 次；每个新步骤重新计数。'),
     h(ErrorText, {text:error}),
@@ -184,8 +234,8 @@ function SettingsCard() {
           h('div',{className:'drm-model'},h('strong',null,rule.model),h('small',null,rule.provider)),
           h(RetrySelect,{label:rule.provider+'/'+rule.model+' 重试次数',value:rule.maxRetries, disabled:busy,onChange:maxRetries=>save({op:'model',provider:rule.provider,model:rule.model,maxRetries}),inherit:'移除规则，继承上级'})))),
         h('form',{className:'drm-add',onSubmit:async e=>{e.preventDefault(); if(await save({op:'model',provider:provider.trim(),model:model.trim(),maxRetries:amount})){setModel('');}}},
-          h('label',null,'提供商 ID',h(SearchableSelect,{label:'提供商 ID',value:provider,options:providers,allowCustom:true,placeholder:'选择或输入提供商',disabled:busy,onChange:selected=>{setProvider(selected);setModel('');}})),
-          h('label',null,'模型 ID',h(SearchableSelect,{label:'模型 ID',value:model,options:catalog.filter(x=>x.provider===provider).map(x=>({value:x.model,label:x.name || x.model})),allowCustom:true,placeholder:'选择或输入模型',disabled:busy,onChange:setModel})),
+          h('div',{className:'drm-field'},'提供商 ID',h(SearchableSelect,{label:'提供商 ID',value:provider,options:providers,allowCustom:true,placeholder:'选择或输入提供商',disabled:busy,onChange:selected=>{setProvider(selected);setModel('');}})),
+          h('div',{className:'drm-field'},'模型 ID',h(SearchableSelect,{label:'模型 ID',value:model,options:catalog.filter(x=>x.provider===provider).map(x=>({value:x.model,label:x.name || x.model})),allowCustom:true,placeholder:'选择或输入模型',disabled:busy,onChange:setModel})),
           h('label',null,'重试次数',h('input',{type:'number','aria-label':'新增模型重试次数',min:0,max:100,step:1,required:true,value:amount,onChange:e=>setAmount(Number(e.target.value))})),
           h('button',{className:'drm-primary',type:'submit',disabled:busy || !provider || !model},'保存模型规则')),
         catalogError ? h('p',{className:'drm-muted'},'模型目录暂不可用，可手动填写 ID。'+catalogError) : null),
@@ -209,8 +259,8 @@ function ErrorRuleEditor({group, sessionId, busy, onSave, onConfirm}) {
     const input={op:'error-rule',errorId:group.id,scope,action,sessionId:targetSession};
     if(action==='allow' && (group.requiresConfirmation || scope==='global'))onConfirm({input,group});else onSave(input);
   }},
-    h('label',null,'作用范围',h(SearchableSelect,{label:'错误规则范围 '+group.id,value:scope,options:scopes,onChange:setScope,disabled:busy})),
-    h('label',null,'处理方式',h(SearchableSelect,{label:'错误规则处理 '+group.id,value:action,options:actions.filter(x=>group.protected ? x.value==='keep' : !locked || x.value!=='allow'),onChange:setAction,disabled:busy})),
+    h('div',{className:'drm-field'},'作用范围',h(SearchableSelect,{label:'错误规则范围 '+group.id,value:scope,options:scopes,onChange:setScope,disabled:busy})),
+    h('div',{className:'drm-field'},'处理方式',h(SearchableSelect,{label:'错误规则处理 '+group.id,value:action,options:actions.filter(x=>group.protected ? x.value==='keep' : !locked || x.value!=='allow'),onChange:setAction,disabled:busy})),
     h('button',{type:'submit',className:'drm-primary',disabled:busy || action==='allow' && locked},'保存错误规则')));
 }
 const INBOX_PAGE_SIZE = 5;
@@ -232,7 +282,7 @@ function ErrorFamilyCard({family,sessionId,busy,onSave,onConfirm,view}) {
       h('button',{type:'button',disabled:busy,onClick:()=>onSave({op:'ignore-error',errorId:group.id,sessionId:sessionId||group.latest.sessionId}),title:'忽略此提供商／模型的此类错误；可在已忽略中恢复或配置'},'忽略此类')):null,
     view==='ignored'?h('div',{className:'drm-row'},h('small',{className:'drm-muted'},family.summaryOnly?'原请求记录已过保留期，仍可用脱敏摘要直接配置。':'此类后续重复错误也会收进已忽略，可在这里直接配置。'),
       h('button',{type:'button',disabled:busy,onClick:()=>onSave({op:'restore-error',familyKey:family.familyKey,sessionId})},family.summaryOnly?'取消后续忽略':'恢复到待配置')):null,
-    family.variants.length>1?h('label',{className:'drm-error-variant'},'具体错误（规则仅作用于选中特征）',
+    family.variants.length>1?h('div',{className:'drm-error-variant'},'具体错误（规则仅作用于选中特征）',
       h(SearchableSelect,{label:'选择具体错误',value:group.id,disabled:busy,onChange:setSelected,
         options:family.variants.map(item=>({value:item.id,label:item.error.message+' · '+item.count+' 次'}))})):null,
     h('pre',{className:'drm-error-message'},group.error.message),
@@ -246,6 +296,7 @@ function ErrorFamilyCard({family,sessionId,busy,onSave,onConfirm,view}) {
 }
 function ErrorInbox({sessionId,onRulesChanged}) {
   const [data,setData]=useState(null),[error,setError]=useState(''),[busy,setBusy]=useState(false),[filter,setFilter]=useState(''),[tab,setTab]=useState('pending'),[confirmation,setConfirmation]=useState(null),[notice,setNotice]=useState(''),[page,setPage]=useState(0);
+  const [confirmationError,setConfirmationError]=useState('');
   const listRef=useRef(null);
   const query='?errors=1'+(sessionId?'&session='+encodeURIComponent(sessionId):'');
   const refresh=useCallback(async(signal)=>{
@@ -254,7 +305,7 @@ function ErrorInbox({sessionId,onRulesChanged}) {
   },[query]);
   useEffect(()=>{const abort=new AbortController();setData(null);setPage(0);refresh(abort.signal);const timer=setInterval(()=>{if(document.visibilityState!=='hidden')refresh(abort.signal);},5000);return()=>{abort.abort();clearInterval(timer);};},[refresh]);
   const save=async input=>{
-    setBusy(true);setError('');setNotice('');
+    setBusy(true);setError('');setNotice('');setConfirmationError('');
     try {
       const visibility=input.op==='ignore-error'||input.op==='restore-error';
       await api('',input.op==='sync-errors'?input:{...input,revision:visibility?data?.visibilityRevision:data?.revision});
@@ -264,7 +315,11 @@ function ErrorInbox({sessionId,onRulesChanged}) {
         :input.op==='sync-errors'?'已读取本会话最近的错误；未恢复运行。':input.op==='remove-error-rule'?'已撤销规则，未忽略的记录会回到待配置。':'已保存规则，可在“已配置”或“自定义规则”查看；未重跑已结束轮次。');
       setConfirmation(null);return true;
     }
-    catch(e){setError(e.message);return false;}
+    catch(e){
+      if (input.confirmRisk) setConfirmationError(e.message);
+      else setError(e.message);
+      return false;
+    }
     finally{setBusy(false);}
   };
   const matching=text=>filter.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean).every(word=>text.toLocaleLowerCase().includes(word));
@@ -293,13 +348,14 @@ function ErrorInbox({sessionId,onRulesChanged}) {
           ?h('div',{className:'drm-rule-list',key:item.id},
             h('div',null,h('strong',null,ERROR_ACTION[item.action]+' · '+ERROR_SCOPE[item.scope]),h('small',{className:'drm-muted'},item.target),h('pre',{className:'drm-error-message'},item.error.code+' · '+item.error.message)),
             h('button',{type:'button',disabled:busy,onClick:()=>save({op:'remove-error-rule',ruleId:item.id})},'撤销规则'))
-          :h(ErrorFamilyCard,{key:item.familyKey,family:item,sessionId,busy,onSave:save,onConfirm:setConfirmation,view:tab})))),
+          :h(ErrorFamilyCard,{key:item.familyKey,family:item,sessionId,busy,onSave:save,onConfirm:choice=>{setConfirmationError('');setConfirmation(choice);},view:tab})))),
     h('p',{className:'drm-foot'},'同类合并，每页最多 5 项。配置仅作用于选中特征；撤销后，未忽略的错误会回到待配置。忽略按提供商／模型作用于此类，仅影响展示，已忽略中可恢复或直接配置。请求记录保留 30 天、最多 1000 次；忽略项仅另存最后一条脱敏摘要，最多 500 类，直到取消忽略。'),
     h(Modal,{open:!!confirmation,onClose:()=>{if(!busy)setConfirmation(null);},title:'确认放行错误重试',closeLabel:'取消放行',className:'drm-confirm'},
       confirmation?h('div',{className:'drm-panel drm-confirm-body'},
         h('p',null,'将对“'+ERROR_SCOPE[confirmation.input.scope]+'”内这一条错误特征允许重试，不代表密钥或配额会自行恢复。每次重试可能产生费用。'),
         h('pre',{className:'drm-error-message'},confirmation.group.error.code+' · '+confirmation.group.error.message),
         h('p',{className:'drm-muted'},'仍遵守已有次数、间隔与取消；不会重跑已结束轮次。'),
+        h(ErrorText,{text:confirmationError}),
         h('button',{type:'button',disabled:busy,onClick:()=>setConfirmation(null)},'取消'),
         h('button',{type:'button',className:'drm-primary',disabled:busy,onClick:()=>save({...confirmation.input,confirmRisk:true})},'确认仅放行此错误')):null));
 }
@@ -316,7 +372,7 @@ function SessionControl({sessionId}) {
       h(ErrorText,{text:error}),
       !session ? h('p',{role:'status'},'正在读取本对话配置…') : h(React.Fragment,null,
         h('p',{className:'drm-model'},h('strong',null,session.model||'尚未选择模型'),h('small',null,session.provider||'')),
-        h('label',{className:'drm-row'},'本对话重试次数',h(RetrySelect,{label:'本对话重试次数',value:session.override,disabled:busy,onChange:maxRetries=>save({op:'session',sessionId,maxRetries}),inherit:'继承模型／上级设置'})),
+        h('div',{className:'drm-row'},'本对话重试次数',h(RetrySelect,{label:'本对话重试次数',value:session.override,disabled:busy,onChange:maxRetries=>save({op:'session',sessionId,maxRetries}),inherit:'继承模型／上级设置'})),
         h('p',{className:'drm-muted','data-testid':'retry-effective'},'当前生效：'+SOURCE[session.source]+' · '+session.maxRetries+' 次 · '+(session.retryIntervalMs === null ? '继承提供商间隔' : '间隔 '+session.retryIntervalMs/1000+' 秒')),
         session.active ? h('div',{className:'drm-note',role:'status'},
           h('strong',null,(session.active.phase==='waiting'?'等待重试':'正在重试')+' · '+session.active.retry+'/'+session.active.maxRetries),
@@ -326,13 +382,12 @@ function SessionControl({sessionId}) {
         h('button',{type:'button',onClick:()=>{setOpen(false);setInboxOpen(true);}},'错误收件箱与规则'),
         h('p',{className:'drm-foot'},'0 次为关闭。只影响当前对话；已有的失败步骤使用开始恢复时的设置。取消会停止当前轮次，保留排队消息。')),
       error ? h('button',{type:'button',onClick:()=>refresh()},'重新读取') : null));
-  return h(React.Fragment,null,h('button',{className:'drm-trigger','aria-label':'当前对话重试设置','aria-haspopup':'dialog','aria-expanded':open,'data-testid':'retry-session-trigger',title:'当前对话重试设置',onClick:()=>{setOpen(true);refresh();}},label),modal,
+  return h(React.Fragment,null,h('style', null, CSS),
+    h('button',{type:'button',className:'drm-trigger','aria-label':'当前对话重试设置','aria-haspopup':'dialog','aria-expanded':open,'data-testid':'retry-session-trigger',title:'当前对话重试设置',onClick:()=>{setOpen(true);refresh();}},label),modal,
     h(Modal,{open:inboxOpen,onClose:()=>setInboxOpen(false),title:'本会话错误收件箱',closeLabel:'关闭错误收件箱',className:'drm-inbox-modal',contentClassName:'drm-inbox-content'},
       inboxOpen?h('div',{className:'drm-panel'},h(ErrorInbox,{sessionId})):null));
 }
 function apply(ctx) {
-  const style=document.createElement('style'); style.dataset.plugin='dsh-retry-manager'; style.textContent=CSS; document.head.appendChild(style);
-  ctx.effect(()=>()=>style.remove());
-  ctx.slots.inject('settings.plugins.tab',()=>ctx.slots.register({name:'settings.plugins.tab',id:'dsh-retry-manager',order:45,label:()=> '请求重试'},SettingsCard));
+  ctx.slots.inject('settings.section',()=>ctx.slots.register({name:'settings.section',id:'dsh-retry-manager',order:45,label:()=> '请求重试'},SettingsCard));
   ctx.slots.inject('conversation.session.header.utilities',()=>ctx.slots.register({name:'conversation.session.header.utilities',id:'dsh-retry-manager',order:25},SessionControl));
 }

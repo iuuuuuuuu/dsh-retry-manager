@@ -1,41 +1,19 @@
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { createTestHost, llm, load } from './test-host.mjs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createStore } from '../src/state.js';
 import { modelKey } from '../src/policy.js';
 import { installExecutor } from '../src/retry.js';
 
-if (!process.env.DSH_DIST) throw new Error('DSH_DIST must point to the real DSH package.json or lib/bin.js. No stub fallback.');
-const requireDsh = createRequire(resolve(process.env.DSH_DIST));
-const load = name => import(pathToFileURL(requireDsh.resolve('@deepseek-ai/' + name)).href);
-const {Context} = await load('cordis');
-const projections = await load('dsh-session-projection');
-const sessions = await load('dsh-session');
-const agents = await load('dsh-agent');
-const llm = await load('dsh-llm');
-const prompt = await load('dsh-system-prompt');
-const tools = await load('dsh-tools');
-const native = await load('dsh-tool-executor-native');
-const loop = await load('dsh-agent-loop');
 const official = await load('dsh-llm-retry');
 const dir = await mkdtemp(join(process.env.DSH_TEST_ROOT || tmpdir(), 'retry-integration-'));
-const ctx = new Context();
-const fibers = [];
-async function mount(plugin, config) { const fiber = ctx.plugin(plugin, config); fibers.push(fiber); await fiber.await(); return fiber; }
+const { ctx, fibers, mount, start } = createTestHost();
 const counts = new Map(); const errors = [];
 try {
-  await mount(projections.SessionProjectionRegistry);
-  await mount(sessions.default);
-  await mount(agents.default);
-  await mount(llm.default);
-  await mount(prompt.default, {});
-  await mount(tools.ToolsService);
-  await mount(native);
-  await mount(loop.AgentLoop, {agents: []});
+  await start();
   const state = await createStore(join(dir, 'state.json'));
   const observer = await mount({name:'retry-integration', inject:['llm','agents','tools','sessionProjections'], async apply(child) {
     await installExecutor(child, state, official.apply);
@@ -53,7 +31,7 @@ try {
           yield {type:'block-end',index:0,block};
           yield {type:'finish',reason:{kind:'tool-calls'}}; return;
         }
-        if (model==='auth' || model==='always-fail' || model==='cancel' || model==='freeze' || n < (model==='tool-once'?4:3)) {
+        if (model==='auth' || model==='always-fail' || model==='cancel' || model==='freeze' || (model!=='success' && n < (model==='tool-once'?4:3))) {
           yield {type:'block-start',index:0,blockType:'text'};
           yield {type:'text-delta',index:0,text:'FAILED PARTIAL'};
           yield {type:'finish',reason:{kind:'error',failure:{code:model==='auth'?'AUTH':'SERVER',message:'Injected failure'}}}; return;
@@ -76,6 +54,13 @@ try {
     try { agent.followup(llm.createUserMessage({content:[{type:'text',text:'integration test'}],source:{kind:'user'}})); await agent.whenIdle(); return events; }
     finally { off(); }
   }
+  const success = await agent('success');
+  const firstTurn = await run(success);
+  assert.equal(counts.get(success.id), 1);
+  assert.equal(firstTurn.filter(event => event.type === 'llm/retry').length, 0);
+  assert.equal(firstTurn.at(-1).type, 'turn/end');
+  assert.equal(firstTurn.at(-1).data.reason.kind, 'completed');
+  console.log('PASS successful initial request is sent once without a retry event');
   let a=await agent(); await configure(s=>s.models[modelKey('integration','model-a')]=2);
   let events=await run(a); assert.equal(counts.get(a.id),3);assert.equal(events.filter(e=>e.type==='llm/retry').length,2);assert.equal(events.at(-1).type,'turn/end');assert.equal(events.at(-1).data.reason.kind,'completed');
   assert.equal(events.filter(e=>e.type==='user/message'&&e.data.content?.some?.(x=>x.text==='integration test')).length,1);

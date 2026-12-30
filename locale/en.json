@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Request retries",
+    "description": "Set global and model retry limits under Settings → 请求重试, or override them in the conversation header. Retries may incur charges. Disable the entire bundle to restore built-in retries."
+  }
+}

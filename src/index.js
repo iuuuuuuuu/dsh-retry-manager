@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import manifest from '../package.json' with { type: 'json' };
 import { pathToFileURL } from 'node:url';
 import { join, isAbsolute, dirname } from 'node:path';
 import { z } from 'zod';
@@ -68,7 +69,7 @@ export async function apply(ctx, config = {}) {
   }
   function currentView(sessionId) {
     const state = store.snapshot();
-    const result = {version: '0.3.1', persistence:{scope:storage.scope,profile:storage.profile}, revision: state.revision, defaultMaxRetries: state.defaultMaxRetries, retryIntervalMs: state.retryIntervalMs,
+    const result = {version: manifest.version, persistence:{scope:storage.scope,profile:storage.profile}, revision: state.revision, defaultMaxRetries: state.defaultMaxRetries, retryIntervalMs: state.retryIntervalMs,
       models: Object.entries(state.models).map(([key, maxRetries]) => { const [provider, model] = JSON.parse(key); return {provider, model, maxRetries}; })};
     if (sessionId) {
       const agent = sessionFor(sessionId);

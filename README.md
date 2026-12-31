@@ -36,9 +36,9 @@
 
 ## 安装与卸载
 
-**0.4.0** 适配 **DSH 0.4.1-alpha.1**，要求 Node.js ≥ 24.9.0。请先核对宿主版本；0.3.1 的重试事件和设置入口与该宿主不兼容。
+**插件 0.4.1** 支持 DSH `>=0.4.0-rc.2 <0.5.0-0`，包含 `0.4.0-rc.2` 和 `0.4.1-alpha.1`，不包含更早的候选版或 `0.5` 预发布版。插件要求 Node.js ≥ 24.9.0；从源码运行时还须满足宿主本身的要求。
 
-- **安装发行版**：从 GitHub Releases 下载 `dsh-retry-manager-0.4.0.tgz`，使用同页 `SHA256SUMS.txt` 核对校验值，然后在 DSH 插件管理器中安装本地压缩包。GitHub 自动生成的源码压缩包不含构建产物，不能代替安装包。
+- **安装发行版**：从 GitHub Releases 下载 `dsh-retry-manager-0.4.1.tgz`，用同页的 `SHA256SUMS.txt` 核对，再在 DSH 插件管理器中安装本地压缩包。Windows 也使用这份安装包。不要使用仓库默认分支或 GitHub 自动生成的源码包，后者不含构建产物。
 - **从源码构建**：使用与宿主匹配的 Node.js，在本仓库执行 `npm ci --ignore-scripts --legacy-peer-deps` 和 `npm run build`，再通过 DSH 插件管理器添加本地目录。目录链接安装需保留该目录、依赖及构建产物。
 
 插件 bundle 会暂时禁用官方 `llm-retry` 条目，并由本插件调用**同一套官方执行器**。
@@ -80,8 +80,8 @@
 
 真实 DSH 错误收件箱和规则集成测试：使用隔离本地 Responses HTTP 服务验证错误归档、脱敏、三层规则、风险确认、官方预算、取消、工具不重放和被动历史同步；不会调用付费模型。
 
-真实 DSH agent 集成测试：将环境变量 `DSH_DIST` 指向 DSH 的 package.json 或 lib/bin.js，运行
-`npm run test:integration`。找不到真实 DSH 会失败，不会以桩或跳过伪装通过。
+真实 DSH 集成测试：将 `DSH_DIST` 指向目标 DSH 的 `package.json` 或 `lib/bin.js`。运行 `npm run test:integration` 时，先用宿主的安装检查器和普通依赖解析规则验证版本边界，再运行 Agent 重试测试。没有真实 DSH 时测试会失败。
+发布前分别使用 `0.4.0-rc.2` 和 `0.4.1-alpha.1` 运行以上集成测试。设置 `RETRY_PLUGIN_ROOT` 可让版本检查和持久化测试使用独立安装的发行包。
 可将 `DSH_TEST_ROOT` 指向统一临时目录。
 
 在相同 `DSH_DIST` 环境下，`npm run test:responses` 使用构建后的插件、真实 DSH Responses 适配器和本地 HTTP 服务器，覆盖 502 → 流内临时上游错误 → 成功、统一预算、5 秒真实等待、取消、永久错误反例和工具不重放。运行前先 `npm run build`，不会调用付费模型。

@@ -1,12 +1,12 @@
 {
   "name": "dsh-retry-manager",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "DSH 模型请求重试管理：模型默认、对话覆盖与原生重试状态。",
   "type": "module",
   "license": "MIT",
   "engines": {
     "node": ">=24.9.0",
-    "dsh": "0.4.1-alpha.1"
+    "dsh": "^0.4.0-rc.2 || ^0.4.1-alpha.1"
   },
   "main": "lib/index.js",
   "exports": {
@@ -41,7 +41,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "node --test test/*.test.mjs",
-    "test:integration": "node scripts/integration.mjs",
+    "test:integration": "node scripts/compatibility-integration.mjs && node scripts/integration.mjs",
     "check:privacy": "node scripts/privacy.mjs",
     "test:responses": "node scripts/responses-integration.mjs",
     "prepack": "npm run build",
@@ -56,7 +56,7 @@
     "zod": "^4.6.6"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm-retry": "0.4.1-alpha.1"
+    "@deepseek-ai/dsh-llm-retry": "^0.4.0-rc.2 || ^0.4.1-alpha.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-llm-retry": {

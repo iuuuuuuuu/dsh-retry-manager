@@ -44,16 +44,27 @@ const server=http.createServer(async(req,res)=>{
 });
 const sockets=new Set();server.on('connection',s=>{sockets.add(s);s.once('close',()=>sockets.delete(s));});
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
-const routes=new Map();let retryFiber;const emitted=[];
+const retryPath='/api/dsh-retry-manager';
+const routes=new Map();const emitted=[];
 const report=name=>{passes.push(name);console.log('PASS '+name)};
 try{
  await start();
  const base={api:'openai-responses',baseURL:'http://127.0.0.1:'+server.address().port+'/v1',apiKeyEnv:'DSH_ERROR_RULE_FIXTURE_KEY',models:[{id:'m',contextWindow:1000000,maxTokens:1000},{id:'m2',contextWindow:1000000,maxTokens:1000}],retryPolicy:{mode:'normal',maxRetries:3,backoff:{initialDelayMs:100,maxDelayMs:100,jitterRatio:0}}};
  await mount(pi,{providers:{'rule-fixture':base,'other-fixture':base}});
- ctx.provide('connection');ctx.set('connection',{fetch:{register:route=>{routes.set(route.path,route);return()=>routes.delete(route.path)}}});
+ ctx.provide('connection');ctx.set('connection',{fetch:{register(route){
+  assert.ok(!routes.has(route.path),'a second active handler must not replace the first');
+  routes.set(route.path,route);return()=>routes.delete(route.path);
+ }}});
  await mount({name:'rule-test-effects',inject:['tools'],apply(child){child.tools.register({name:'record_error_rule_side_effect',description:'real once-only test side effect',parameters:{type:'object',properties:{marker:{type:'string'}},required:['marker'],additionalProperties:false},output:{schema:{type:'string'},render:(_args,value)=>[{type:'text',text:value}]},execute:async({marker})=>{sideEffects.set(marker,(sideEffects.get(marker)||0)+1);return'done';}});child.on('session/event',(session,event)=>{emitted.push({sessionId:session.id,event});const old=records.get(session.id)??[];old.push(event);records.set(session.id,old);});}});
- retryFiber=await mount(plugin,{stateFile});
- async function request(body,query='') {const route=routes.get('/api/dsh-retry-manager');assert.ok(route,'real host API route registered');const res=await route.fetch(new Request('http://local/api/dsh-retry-manager'+query,body?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}:undefined));return {status:res.status,value:await res.json()};}
+ let retryHandle=await mount(plugin,{stateFile});
+ async function unmountRetry() {
+  const oldRoute=routes.get(retryPath);
+  assert.ok(oldRoute,'expected an active retry handler');
+  await retryHandle.dispose();
+  assert.equal(routes.has(retryPath),false,'unmount must unregister the retry handler');
+  assert.equal((await oldRoute.fetch(new Request('http://local'+retryPath))).status,503,'disposed handler must reject requests');
+ }
+ async function request(body,query='') {const route=routes.get(retryPath);assert.ok(route,'real host API route registered');const res=await route.fetch(new Request('http://local'+retryPath+query,body?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}:undefined));return {status:res.status,value:await res.json()};}
  async function view(sessionId){const x=await request(undefined,'?errors=1'+(sessionId?'&session='+sessionId:''));assert.equal(x.status,200);assert.equal(x.value.collectionError,null);return x.value;}
  async function inboxSnapshot() {
   const {inboxRevision,groups}=await view();
@@ -102,7 +113,12 @@ try{
  const stale=(await view()).revision;await configure({op:'default',maxRetries:2});const conflict=await request({op:'error-rule',revision:stale,errorId:custom.id,scope:'model',action:'allow',sessionId:a.agent.id});assert.equal(conflict.status,409);report('stale rule writes conflict instead of overwriting another window');
  await removeRules();await setRule(custom,'model','allow',a.agent.id);let edit;const stop=ctx.on('session/event',(session,event)=>{if(session.id===a.agent.id&&event.type==='llm/retry'&&!edit)edit=setRule(custom,'model','deny',a.agent.id);});events=await run(a,['custom']);stop();await edit;assert.equal(calls.get(a.marker),3);assert.deepEqual(retries(events).map(e=>e.data.retry),[1,2]);events=await run(a,['custom','ok']);assert.equal(calls.get(a.marker),1);report('rule edits during backoff do not reset or replace captured step policy; next step sees them');
  await removeRules();await setRule(custom,'model','allow',a.agent.id);let tool=await agent(['tool','custom','ok']);events=await run(tool,['tool','custom','ok']);assert.equal(kind(events),'completed');assert.equal(calls.get(tool.marker),3);assert.equal(sideEffects.get(tool.marker),1);report('custom-rule recovery never repeats an already executed tool');
- const beforePersist=await view();const beforeEntries=beforePersist.groups.reduce((n,g)=>n+g.count,0);await retryFiber.dispose();retryFiber=await mount(plugin,{stateFile});const resumed=await view();assert.equal(resumed.rules.length,beforePersist.rules.length);assert.equal(resumed.groups.reduce((n,g)=>n+g.count,0),beforeEntries);events=await run(a,['custom','ok']);assert.equal(calls.get(a.marker),2);report('inbox and rule configuration survive plugin reactivation');
+ const beforePersist=await view();const beforeEntries=beforePersist.groups.reduce((n,g)=>n+g.count,0);
+ await unmountRetry();
+ retryHandle=await mount(plugin,{stateFile});
+ const resumed=await view();assert.equal(resumed.rules.length,beforePersist.rules.length);assert.equal(resumed.groups.reduce((n,g)=>n+g.count,0),beforeEntries);
+ events=await run(a,['custom','ok']);assert.equal(calls.get(a.marker),2);assert.equal(retries(events).length,1);assert.equal(kind(events),'completed');
+ report('inbox and rule configuration survive plugin reactivation with one retry handler');
  // Exercise the actual passive-history API with a live observed log, no Agent activation or prompt.
  const queryModule=await load('dsh-session-query');await mount(queryModule.default,{});
  // All failures in b match the model rule; a also has failures whose rules were removed.
@@ -154,7 +170,10 @@ try{
  const restore=await request({op:'restore-error',revision:visibility.visibilityRevision,familyKey:pending502.familyKey,sessionId:displayTest.agent.id});assert.equal(restore.status,200);visibility=await view(displayTest.agent.id);assert.equal(visibility.views.pending.find(f=>f.error.status===502).variants.length,2);assert.ok(!visibility.views.ignored.some(f=>f.error.status===502));
  report('ignore and restore affect only display, survive new variants, preserve explicit rules and reject stale visibility writes');
  const latestPending=visibility.views.pending.find(f=>f.error.status===502).variants[0];assert.equal((await request({op:'ignore-error',revision:visibility.visibilityRevision,errorId:latestPending.id,sessionId:displayTest.agent.id})).status,200);
- await retryFiber.dispose();const archived=JSON.parse(await readFile(inboxFile,'utf8'));archived.entries=[];await writeFile(inboxFile,JSON.stringify(archived));retryFiber=await mount(plugin,{stateFile});const summaryView=await view(displayTest.agent.id),summary=summaryView.views.ignored.find(f=>f.error.status===502);assert.ok(summary.summaryOnly);assert.equal(summary.count,0);assert.equal(summary.variants[0].occurrences.length,0);
+ await unmountRetry();
+ const archived=JSON.parse(await readFile(inboxFile,'utf8'));archived.entries=[];await writeFile(inboxFile,JSON.stringify(archived));
+ retryHandle=await mount(plugin,{stateFile});
+ const summaryView=await view(displayTest.agent.id),summary=summaryView.views.ignored.find(f=>f.error.status===502);assert.ok(summary.summaryOnly);assert.equal(summary.count,0);assert.equal(summary.variants[0].occurrences.length,0);
  await setRule(summary.variants[0],'model','keep',displayTest.agent.id);assert.equal((await view(displayTest.agent.id)).views.ignored.find(f=>f.error.status===502).variants[0].current.action,'keep');assert.ok((await view(displayTest.agent.id)).views.configured.some(f=>f.variants.some(g=>g.id===summary.variants[0].id)));
  const finalRestore=await request({op:'restore-error',revision:(await view()).visibilityRevision,familyKey:summary.familyKey});assert.equal(finalRestore.status,200);assert.equal((await view()).views.ignored.length,0);assert.equal(calls.get(displayTest.marker),2);
  report('ignored summaries remain findable and configurable after record expiry and plugin restart, without rerunning a turn');

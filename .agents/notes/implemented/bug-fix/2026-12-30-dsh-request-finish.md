@@ -14,6 +14,7 @@ Status: implemented
 
 `engines.dsh` 和可选的 `@deepseek-ai/dsh-llm-retry` peer 同用 `^0.4.0-rc.2 || ^0.4.1-alpha.1`。DSH 让预发布参与比较，等效区间是 `>=0.4.0-rc.2 <0.5.0-0`。普通依赖解析只接受比较符中明确出现的预发布版本组，因此第二项不能省略，否则 `0.4.1-alpha.1` 会被 peer 拒绝。
 
+- 按 `v0.4.1-alpha.1/cordis-fiber-settle` 迁移测试宿主：优先 `ctx.use`，稳定版无该接口时用 `ctx.plugin`。按依赖顺序保存并等待每个加载句柄，调用方只得到普通的 `dispose` 句柄。Alpha 2 的函数插件在 `await` 后返回 `undefined`，不能用该结果卸载插件。
 - 版本差异主要依据随宿主发布的迁移说明：`v0.3.0-rc.4/agent-request-finish-event`、`v0.2.3-alpha.2` 的客户端组件与 React 19，以及会话存储、原生工具注册表和 Agent 创建接口。未采用与本插件无关的账户、硬件和其他扩展迁移。
 - 新版下拉菜单打开时定位到已有规则，避免回车直接采用“移除规则”；确认框内的写入失败独立于后台刷新显示。
 - 设置的分区、会话刷新与收件箱查询见[按需读取重试视图](../feature/2026-12-30-retry-view-refresh.md)。
@@ -24,6 +25,7 @@ Status: implemented
 - 锁定单一版本最容易复现实验环境，但会拒绝接口一致的稳定通道；把下限写成 `0.4.0` 也会排除带后缀的 `0.4.0-rc.2`。
 - 取消上界能免去未来升级时调整声明，但无法保护已变更的事件和插槽。仅写 `<0.5.0` 还会让 DSH 接受 `0.5.0` 的预发布版。
 - 保持内置重试并等待上游兼容版无需维护派生版本；但当前无法按会话覆盖或应用精确错误规则。
+- 旧的 `fiber.await()` 便于复用现有代码，但在 Alpha 2 上缺少依赖时也能正常返回；异步函数直接返回 `fiber` 又会被当作 Promise 等待，调用方拿不到原句柄。
 
 ## Consequences
 
@@ -36,3 +38,5 @@ Status: implemented
 先在未改的 0.4.0 清单上运行 `node scripts/compatibility-integration.mjs`，确认 `0.4.0-rc.2` 被宿主拒绝。改后用两个通道各自的 `DSH_DIST` 运行 `npm run test:integration`，核对原生安装判断、普通 peer 匹配、锁文件和宿主执行器版本；覆盖两个通道、同系列补丁及范围外的早期候选版与 0.5 预发布版。
 
 构建后运行 `npm test` 和 `npm run test:responses`、`test:rules`、`test:compact`、`test:persistence`。用真实的官方执行器和本地故障输入核对成功不重发、有限预算、工具不重放、取消、规则与配置持久化。将 `RETRY_PLUGIN_ROOT` 指向独立安装的发布包，再验版本和进程重启；宿主回归不等同于 Windows 桌面真机验证。
+
+用真实宿主运行 `test:rules`，核对两次卸载均注销路由，旧处理器返回 503，重载后已保存的规则生效且只调度一次重试。

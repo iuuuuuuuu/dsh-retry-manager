@@ -12,10 +12,11 @@ export function createTestHost() {
   const ctx = new Context();
   const fibers = [];
   async function mount(plugin, config) {
-    const fiber = ctx.plugin(plugin, config);
+    const fiber = typeof ctx.use === 'function' ? ctx.use(plugin, config) : ctx.plugin(plugin, config);
     fibers.push(fiber);
-    await fiber.await();
-    return fiber;
+    // Alpha 2 resolves a function plugin to undefined. Keep the thenable out of the async return value.
+    await fiber;
+    return { dispose: () => fiber.dispose() };
   }
   async function start() {
     // Without a persistence backend the production data service keeps test logs in memory.

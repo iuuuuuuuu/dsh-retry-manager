@@ -19,7 +19,7 @@ try {
   process.argv[1] = requireDsh.resolve('@deepseek-ai/dsh/lib/bin.js');
   await start();
   const lookups = [];
-  let maxRetries = 5, calls = 0, register, disconnect, overrideFailure;
+  let maxRetries = 5, calls = 0, register, disconnect, overrideFailure, nextRequest;
   class Catalog extends llm.LlmAdapter {
     providerInfo(id) { return {id, name:id}; }
     providerRetryPolicy() {
@@ -30,8 +30,17 @@ try {
       if (id === 'other') throw new Error('offline fixture');
       return [{id:model, name:model, provider:id}];
     }
-    async *stream() {
+    async *stream({signal}) {
       calls++;
+      if (nextRequest) {
+        nextRequest.entered.resolve(signal);
+        await nextRequest.release.promise;
+        yield {type:'block-start', index:0, blockType:'text'};
+        yield {type:'text-delta', index:0, text:'ok'};
+        yield {type:'block-end', index:0, block:{type:'text', text:'ok'}};
+        yield {type:'finish', reason:{kind:'stop'}};
+        return;
+      }
       yield {type:'finish', reason:{kind:'error', failure:overrideFailure?.() ?? {code:'SERVER', message:'injected failure'}}};
     }
   }
@@ -77,6 +86,7 @@ try {
   const read = async (query, body) => (await request(query, body)).data;
   const short = '?compact=1', inbox = '?errors=1&compact=1', session = short + '&session=' + a;
   const scopeA = inbox + '&session=' + a, scopeB = inbox + '&session=' + b;
+  const onlyRules = '&configured=rules';
   const poll = (query, previous, status) => request(query + '&cursor=' + previous.cursor, undefined, status);
 
   assert.deepEqual((await read('?catalog=providers')).providers, [{id:provider, name:provider}, {id:'other', name:'other'}]);
@@ -180,6 +190,20 @@ try {
   assert.deepEqual(globalRule, originalView);
   await poll(scopeA, globalRule, 204);
 
+  const compareRules = (reduced, previous) => {
+    const {configured, ...views} = previous.views;
+    assert.ok(configured.length);
+    assert.notEqual(reduced.cursor, previous.cursor);
+    assert.deepEqual(reduced, {...previous, cursor:reduced.cursor, views});
+    assert.deepEqual(filterInbox(reduced, 'rules', deny), filterInbox(previous, 'rules', deny));
+  };
+  const slim = (await poll(scopeA + onlyRules, globalRule)).data;
+  compareRules(slim, globalRule);
+  await poll(scopeA + onlyRules, slim, 204);
+  assert.deepEqual((await poll(scopeA, slim)).data, globalRule);
+  assert.deepEqual((await poll(scopeB + onlyRules, slim)).data.rules, otherRules.rules);
+  assert.deepEqual(await read('?errors=1' + onlyRules), await read('?errors=1'));
+
   const removed = await read(session, {op:'remove-error-rule', ruleId:all.rules[0].id, revision:globalRule.revision});
   assert.equal(removed.sessionId, a);
   assert.equal(removed.rules.length, 2);
@@ -207,6 +231,7 @@ try {
   assert.equal(pruned.views.ignored[0].summaryOnly, true);
   assert.equal(pruned.views.configured[0].summaryOnly, true);
   assert.deepEqual(pruned.views.ignored[0].variants[0].occurrences, []);
+  compareRules(await read(inbox + onlyRules), pruned);
   const restored = await read(session, {op:'restore-error', familyKey:family.familyKey, revision:pruned.visibilityRevision});
   assert.equal(restored.sessionId, a);
   assert.deepEqual(restored.views.ignored, []);
@@ -233,8 +258,88 @@ try {
   await poll(inbox, synced, 204);
   console.log('PASS compact cancellation prevents redelivery; sync preserves the selected scope');
 
+  // The Host can fail before a header exists, even before step/start. Initial
+  // AgentOptions are not a model/selection event that a replay can infer.
+  const firstId = 'retry-prepare-' + randomUUID();
+  const quietId = 'retry-skip-' + randomUUID();
+  const first = await ctx.get('agents').create({sessionId:firstId,agentOptions:{provider,model},meta:{cwd:dir}});
+  const firstScope = inbox + '&session=' + firstId;
+  const block = ctx.on('agent/pre-step',async ({agent}, next) => {
+    if (agent.id === firstId || agent.id === quietId) throw new llm.LlmError('initial setup failed','INVALID_CONFIG');
+    return next();
+  });
+  try {
+    first.agent.followup(llm.createUserMessage({content:[{type:'text',text:'prepare fixture'}], source:{kind:'user'}}));
+    await first.agent.whenIdle();
+    assert.ok(!first.agent.session.requestHeader());
+    const live = await read(firstScope);
+    const setup = live.views.pending[0].variants[0];
+    assert.deepEqual([setup.provider,setup.model,setup.canAllow,setup.occurrences[0].step],[provider,model,false,0]);
+    const replayed = await read(firstScope,{op:'sync-errors',sessionId:firstId});
+    assert.deepEqual(replayed.views.pending,live.views.pending);
+    assert.equal(replayed.inboxRevision,live.inboxRevision);
+
+    const kept = await read(firstScope,{op:'error-rule',scope:'model',action:'keep',
+      sessionId:firstId,errorId:setup.id,revision:replayed.revision});
+    const rule = kept.rules.find(r=>r.scope==='model' && r.error.fingerprint===setup.error.fingerprint);
+    assert.equal(rule.action,'keep');
+    const quiet = await ctx.get('agents').create({sessionId:quietId,agentOptions:{provider,model},meta:{cwd:dir}});
+    const quietScope = inbox + '&session=' + quietId;
+    try {
+      quiet.agent.followup(llm.createUserMessage({content:[{type:'text',text:'known route'}],source:{kind:'user'}}));
+      await quiet.agent.whenIdle();
+      assert.ok(!quiet.agent.session.requestHeader());
+      assert.equal((await read(quietScope)).inboxRevision,kept.inboxRevision);
+      const syncedQuiet = await read(quietScope,{op:'sync-errors',sessionId:quietId});
+      assert.equal(syncedQuiet.inboxRevision,kept.inboxRevision);
+      assert.deepEqual(syncedQuiet.views.pending,[]);
+    } finally { await quiet.dispose(); }
+    await read(firstScope,{op:'remove-error-rule',ruleId:rule.id,revision:kept.revision});
+    console.log('PASS history sync cannot reintroduce a skipped headerless failure with an empty route');
+  } finally { block(); await first.dispose(); }
+
+  handle.agent.model.select({provider,model:'model-b',reasoningEffort:'unsupported'});
+  handle.agent.followup(llm.createUserMessage({content:[{type:'text', text:'switch fixture'}],source:{kind:'user'}}));
+  await handle.agent.whenIdle();
+  assert.equal(handle.agent.session.requestHeader().config.model,model);
+  const failedSelection = data => data.views.pending.flatMap(f=>f.variants).find(g=>g.error.code==='UNSUPPORTED_REASONING_EFFORT');
+  const afterSwitch=failedSelection(await read(scopeA));
+  assert.equal(afterSwitch.model,'model-b');
+  assert.equal(afterSwitch.canAllow,false);
+  const replaySwitch=await read(scopeA,{op:'sync-errors',sessionId:a});
+  assert.deepEqual(failedSelection(replaySwitch),afterSwitch);
+  handle.agent.model.select({provider,model});
+  assert.equal(calls,1);
+  console.log('PASS live and replayed preparation failures keep the selected route without a matching request header');
+
+  // pre-step can change the next selection after the Host has captured this one.
+  const pinnedId = 'retry-captured-' + randomUUID();
+  const pinned = await ctx.get('agents').create({sessionId:pinnedId,agentOptions:{provider,model},meta:{cwd:dir}});
+  const pinScope = inbox + '&session=' + pinnedId;
+  const changeSelection = ctx.on('agent/pre-step',async ({agent,modelSelection},next) => {
+    if (agent.id === pinnedId) {
+      assert.equal(modelSelection.model,model);
+      agent.model.select({provider,model:'model-b'});
+    }
+    return next();
+  });
+  try {
+    pinned.agent.model.select({provider,model,reasoningEffort:'unsupported'});
+    pinned.agent.followup(llm.createUserMessage({content:[{type:'text',text:'captured route'}],source:{kind:'user'}}));
+    await pinned.agent.whenIdle();
+    assert.equal(pinned.agent.model.current().model,'model-b');
+    assert.ok(!pinned.agent.session.requestHeader());
+    const live = await read(pinScope), group = failedSelection(live);
+    assert.deepEqual([group.provider,group.model,group.canAllow,group.occurrences[0].step],[provider,model,false,1]);
+    const replayed = await read(pinScope,{op:'sync-errors',sessionId:pinnedId});
+    assert.deepEqual(replayed.views.pending,live.views.pending);
+    assert.equal(replayed.inboxRevision,live.inboxRevision);
+    assert.equal(calls,1);
+  } finally { changeSelection(); await pinned.dispose(); }
+  console.log('PASS selecting a different model in pre-step cannot reassign this step’s preparation failure');
+
   // Keep the same file revisions while exercising the real collector's write failure.
-  await read(session, {op:'session', sessionId:a, revision:synced.revision, maxRetries:0});
+  await read(session, {op:'session', sessionId:a, revision:(await read(session)).revision, maxRetries:0});
   const beforeFailure = await read(inbox);
   const intact = await readFile(inboxFile, 'utf8');
   await writeFile(inboxFile, '{');
@@ -270,7 +375,13 @@ try {
   const seed = JSON.parse(await readFile(inboxFile,'utf8'));
   seed.entries = [...mixed,...archived]; seed.ignored = []; seed.revision++;
   await writeFile(inboxFile,JSON.stringify(seed));
+  const enabledSession = await read(session);
+  assert.equal(enabledSession.session.providerAvailable, true);
   disconnect();
+  const offlineSession = await read(session);
+  assert.equal(offlineSession.session.providerAvailable, false);
+  assert.equal(offlineSession.session.override, 0);
+  assert.equal(offlineSession.session.maxRetries, 0);
   const offline = await read(scopeA);
   const variants = offline.views.pending.flatMap(f=>f.variants);
   const sample = variants.find(g=>g.id===archived[0].groupId);
@@ -312,6 +423,8 @@ try {
   assert.equal(allowed.inboxRevision,offline.inboxRevision);
   assert.equal(calls,2);
   register();
+  assert.equal((await read(session)).session.providerAvailable, true);
+  console.log('PASS session availability distinguishes saved zero from a disconnected provider');
   const online = (await poll(scopeA,allowed)).data;
   const current = online.views.configured.flatMap(f=>f.variants).find(g=>g.id===sample.id);
   assert.equal(current.providerAvailable,true);
@@ -331,7 +444,11 @@ try {
   await request(scopeA,edit(denied,{ruleId:randomUUID()}),409);
   await request(scopeA,edit(denied,{target:JSON.stringify([provider,'invented'])}),400);
   await request(scopeA,edit(denied,{requestBoundary:true}),400);
-  const duplicated=await read(scopeA,edit(denied,{scope:'session',target:a,copy:true}));
+  const minimal=await read(scopeA + onlyRules,edit(denied,{scope:'session',target:a,copy:true}));
+  const duplicated=await read(scopeA);
+  compareRules(minimal, duplicated);
+  await poll(scopeA + onlyRules, minimal, 204);
+  console.log('PASS rules-only reads and writes omit duplicate configured groups and preserve filters, summaries and cursor isolation');
   const local=duplicated.rules.find(r=>r.scope==='session');
   assert.ok(local && local.id!==savedQuota.id);
   assert.equal(duplicated.rules.length,denied.rules.length+1);
@@ -373,6 +490,78 @@ try {
   assert.equal(replay.ruleInfo[local.id].count,0);
   assert.equal(calls-startCalls,2);
   console.log('PASS confirmed quota rule retries with a finite budget and ignores changing amounts in live and replayed errors');
+
+  // A new message arriving at the abort boundary starts a separate driver.
+  // Its response must not hold open the previous turn’s cancel request.
+  overrideFailure = undefined;
+  const ends = [], reply = Promise.withResolvers(), deadline = Promise.withResolvers();
+  const gate = {entered:Promise.withResolvers(), release:Promise.withResolvers()};
+  const submit = text => handle.agent.followup(llm.createUserMessage({content:[{type:'text', text}], source:{kind:'user'}}));
+  let cancelId, followupRunning = false;
+  gate.entered.promise.then(() => { followupRunning = true; });
+  const unsubscribe = ctx.on('session/event', (owner, event) => {
+    if (owner.id !== a) return;
+    if (event.type === 'llm/retry' && !cancelId) {
+      cancelId = event.data.retryId;
+      reply.resolve(read(session, {op:'cancel', sessionId:a, retryId:cancelId}));
+    }
+    if (event.type === 'turn/end') {
+      ends.push(event.data.reason.kind);
+      if (ends.length === 1 && ends[0] === 'aborted') {
+        nextRequest = gate;
+        // Session appends are deliberately non-reentrant during turn/end.
+        Promise.resolve().then(() => submit('independent follow-up')).catch(deadline.reject);
+      }
+    }
+  });
+  const timer = setTimeout(() => deadline.reject(new Error(followupRunning
+    ? 'Old cancellation waited on the new model request' : 'Follow-up never reached the provider: '+ends)), 6000);
+  try {
+    submit('cancel only this turn');
+    const [replyView] = await Promise.race([Promise.all([reply.promise,gate.entered.promise]), deadline.promise]);
+    assert.equal(replyView.session.active,null);
+    await Promise.race([request(session,{op:'cancel',sessionId:a,retryId:cancelId},409),deadline.promise]);
+  } finally {
+    clearTimeout(timer);
+    gate.release.resolve();
+    await handle.agent.whenIdle();
+    unsubscribe();
+  }
+  assert.deepEqual(ends,['aborted','completed']);
+  console.log('PASS cancellation returns while an independent follow-up request is still running');
+
+  // Once a different retry has begun, its original request is cancellable,
+  // but neither the previous ID nor cancellation itself may discard new input.
+  nextRequest = undefined;
+  const runningGate = {entered:Promise.withResolvers(), release:Promise.withResolvers()};
+  const timeout = Promise.withResolvers(), initialCalls = calls;
+  const queued = llm.createUserMessage({content:[{type:'text',text:'preserved'}], source:{kind:'user'}});
+  const onRetry = ctx.on('session/event',(owner,event) => {
+    if (owner.id === a && event.type === 'llm/retry') nextRequest = runningGate;
+  });
+  const killTimer = setTimeout(() => timeout.reject(new Error('Timed out stopping an in-flight retry')),8000);
+  const bounded = work => Promise.race([work,timeout.promise]);
+  try {
+    submit('cancel an active request');
+    const signal = await bounded(runningGate.entered.promise);
+    const active = (await bounded(read(session))).session.active;
+    assert.equal(active.phase,'retrying');
+    assert.notEqual(active.retryId,cancelId);
+    await bounded(request(session,{op:'cancel',sessionId:a,retryId:cancelId},409));
+    assert.equal(signal.aborted,false);
+    handle.agent.followup(queued);
+    const stopped = await bounded(read(session,{op:'cancel',sessionId:a,retryId:active.retryId}));
+    assert.equal(stopped.session.active,null);
+    assert.equal(signal.aborted,true);
+  } finally {
+    onRetry();
+    runningGate.release.resolve();
+    clearTimeout(killTimer);
+    await handle.agent.whenIdle();
+  }
+  assert.equal(calls,initialCalls+2);
+  assert.deepEqual(handle.agent.inbox.nextTurn.map(m=>m.id),[queued.id]);
+  console.log('PASS in-flight cancellation preserves queued messages and refuses the previous retry ID');
 } finally {
   process.argv[1] = previousArg;
   await handle?.dispose();

@@ -6,6 +6,7 @@ import { errorSignatureSchema, matchedRule, redactToolArguments } from './rules.
 import {initializeStore,createFileReader,withStorageLock} from './storage.js';
 
 export const MAX_ERROR_EVENTS = 1000;
+const MAX_LIVE_BATCH = 64;
 export const ERROR_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const secretField = /(?:authorization|cookie|api[-_]?key|token|password|secret|credential|signature|client[-_]?key)|^(?:headers|prompt|messages|input|output|body|request|response)$/i;
 const censor = redact({paths: ['secret'], serialize: false, censor: '[已脱敏]'});
@@ -62,15 +63,23 @@ const schema = z.object({version:z.literal(1), revision:z.number().int().nonnega
   entries:z.array(entrySchema).max(MAX_ERROR_EVENTS), ignored:z.array(ignoredSchema).max(MAX_IGNORED_FAMILIES).default([])}).strict();
 const emptyInbox=()=>({version:1,revision:0,visibilityRevision:0,entries:[],ignored:[]});
 
-// A passive replay can report several outcomes for the same attempt. Fold
+// Live collection and replay can report several outcomes for the same attempt. Fold
 // them in order before doing one retention pass and one atomic file write.
 function mergeRecords(next, inputs) {
   const cutoff = Date.now() - ERROR_RETENTION_MS;
   const records = new Map(next.entries.map(entry => [entry.id, entry]));
   const ignored = new Map(next.ignored.map(item => [item.key, item]));
   let changed = false, summaryChanged = false;
-  for (const input of inputs) {
+  for (let input of inputs) {
     if (input.time < cutoff) continue;
+    // A passive replay cannot recover a model supplied solely through agent
+    // options. It must not erase the route known at the live boundary.
+    if (!input.provider && !input.model) {
+      const known = records.get(input.id) ?? next.ignored.find(i => i.sample.id === input.id)?.sample;
+      if (known?.provider && known.model && known.error.fingerprint === input.error.fingerprint) {
+        input = {...input,provider:known.provider,model:known.model,groupId:known.groupId};
+      }
+    }
     const item = ignored.size ? ignored.get(errorFamilyKey(input.provider, input.model, input.error)) : undefined;
     // An ignored sample can outlive its original entry after the history cap.
     const previous = records.get(input.id) ?? (item?.sample.id === input.id ? item.sample : undefined);
@@ -97,16 +106,25 @@ function mergeRecords(next, inputs) {
   return true;
 }
 
-export async function createInbox(file,{legacyFile}={}) {
-  const loaded=await initializeStore(file,legacyFile,schema,'错误收件箱',emptyInbox);
+export async function createInbox(file,{legacyFile,requireLegacy=false,onUnavailable}={}) {
   const read=createFileReader(file,schema,'错误收件箱',emptyInbox);
-  let state=loaded.state,persisted=loaded.persisted,queue=Promise.resolve();
+  // Unreadable is not empty. Until a valid file is opened, even live writes
+  // must refuse to initialize a replacement if the broken file disappears.
+  let state, persisted=true, queue=Promise.resolve();
+  let liveBatch;
   async function reload(force=false) {
     const loaded=await read(!persisted,force);
     state=loaded.state;persisted=loaded.persisted;
   }
+  function drain() {
+    // A drain or any subsequent command seals the current tail immediately.
+    liveBatch = undefined;
+    return queue;
+  }
   function enqueue(operation) {
-    const pending=queue.then(operation);queue=pending.catch(()=>{});return pending;
+    const pending = drain().then(operation);
+    queue = pending.catch(() => undefined); // Only the caller receives the failure.
+    return pending;
   }
   function commit(change) {
     return withStorageLock(file,async()=>{
@@ -129,8 +147,36 @@ export async function createInbox(file,{legacyFile}={}) {
       next.entries=entries;
     });
   }
-  await pruneExpired();
-  const recordMany=inputs=>inputs.length ? transact(next=>mergeRecords(next,inputs)) : Promise.resolve();
+  try {
+    const loaded=await initializeStore(file,legacyFile,schema,'错误收件箱',emptyInbox,requireLegacy);
+    state=loaded.state;persisted=loaded.persisted;
+    await pruneExpired();
+  } catch (error) {
+    if (!onUnavailable) throw error;
+    onUnavailable(error);
+  }
+  function recordMany(inputs) {
+    if (!inputs.length) return drain();
+    return enqueue(() => {
+      // Stop accepting observations before I/O, without closing a later batch.
+      if (liveBatch?.inputs === inputs) liveBatch = undefined;
+      return commit(next => mergeRecords(next, inputs));
+    });
+  }
+  function record(input) {
+    // Validate each observation before sharing a commit; report failures in order.
+    let entry;
+    try { entry = entrySchema.parse(input); }
+    catch (error) { return enqueue(() => { throw error; }); }
+    if (liveBatch && liveBatch.inputs.length < MAX_LIVE_BATCH) {
+      liveBatch.inputs.push(entry);
+      return liveBatch.pending;
+    }
+    const inputs = [entry];
+    const pending = recordMany(inputs);
+    liveBatch = {inputs, pending};
+    return pending;
+  }
   return {
     prune:()=>enqueue(async()=>{await reload();await pruneExpired();}),
     revision:()=>state.revision,
@@ -154,9 +200,9 @@ export async function createInbox(file,{legacyFile}={}) {
       const cutoff = Date.now() - ERROR_RETENTION_MS;
       return structuredClone({...state,entries:state.entries.filter(entry=>entry.time>=cutoff)});
     },
-    record:input=>recordMany([input]),
+    record,
     recordMany,
-    drain:()=>queue
+    drain
   };
 }
 

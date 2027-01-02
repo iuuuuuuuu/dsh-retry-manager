@@ -24,6 +24,65 @@ test('legacy migration preserves bytes, never overwrites existing canonical data
  const absent=join(dir,'other/state.json');await writeFile(legacy,'bad-legacy');await assert.rejects(createStore(absent,{legacyFile:legacy}),/读取失败/);await assert.rejects(readFile(absent),e=>e.code==='ENOENT');
  }finally{await rm(dir,{recursive:true,force:true});}
 });
+
+async function migrationFiles(t, data) {
+  const dir=await root();
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const legacyFile=join(dir,'legacy.json'), file=join(dir,'target.json');
+  const raw=JSON.stringify(data,null,'\t')+'\r\n';
+  await writeFile(legacyFile,raw);
+  return {legacyFile,file,raw};
+}
+
+// A pre-0.4.2 error includes the parser echo and its exact original fingerprint.
+const legacyError={code:'INVALID_TOOL_ARGUMENTS',message:'Tool call "sample": unexpected token near "PARSER_ECHO"',
+  fingerprint:'757d75c0eeaae004b9e022d245af2a7ca7588fc75ab58bcd460151daf6a8e42b'};
+const summary=errorSignature(legacyError);
+const legacyEntry={time:Date.now(),id:'s:1',groupId:groupId('p','m',legacyError.fingerprint),sessionId:'s',
+  provider:'p',model:'m',turn:1,step:1,seq:1,error:legacyError,boundary:true,outcome:'terminal'};
+const legacyRule={id:'71afea74-40c4-407d-ae0b-2e1b185e8f2b',scope:'model',target:'["p","m"]',action:'keep',
+  error:legacyError,confirmedRisk:false,createdAt:1,updatedAt:1};
+const ignoredSample={key:errorFamilyKey('p','m',legacyError),ignoredAt:legacyEntry.time,sample:legacyEntry};
+
+test('migration preserves clean bytes despite old missing defaults, key order and already redacted samples',async t=>{
+  for(const [open,data,defaults] of [
+    [createStore,{sessions:{retained:0},models:{},defaultMaxRetries:2,revision:3,version:1},{retryIntervalMs:null,errorRules:[]}],
+    [createInbox,{entries:[{...legacyEntry,error:summary}],revision:4,version:1},{visibilityRevision:0,ignored:[]}]
+  ]) {
+    const {file,legacyFile,raw}=await migrationFiles(t,data);
+    const store=await open(file,{legacyFile});
+    assert.deepEqual(store.snapshot(),{...data,...defaults});
+    assert.equal(await readFile(legacyFile,'utf8'),raw);
+    assert.equal(await readFile(file,'utf8'),raw);
+  }
+});
+
+for(const [location,open,data,errorOf] of [
+  ['rule',createStore,{...oldState,errorRules:[legacyRule]},s=>s.errorRules[0].error],
+  ['entry',createInbox,{version:1,revision:4,entries:[legacyEntry]},s=>s.entries[0].error],
+  ['ignored sample alone',createInbox,{version:1,revision:5,entries:[],ignored:[ignoredSample]},s=>s.ignored[0].sample.error]
+]) {
+  test('migration redacts tool arguments in the copied '+location+' without changing its fingerprint or source',async t=>{
+    const {file,legacyFile,raw}=await migrationFiles(t,data);
+    const store=await open(file,{legacyFile});
+    assert.equal(await readFile(legacyFile,'utf8'),raw);
+    const copy=await readFile(file,'utf8');
+    assert.ok(!copy.includes('PARSER_ECHO'),'new file must not contain the old parser echo');
+    const saved=JSON.parse(copy);
+    assert.equal(errorOf(saved).fingerprint,legacyError.fingerprint);
+    assert.deepEqual(errorOf(saved),summary);
+    assert.deepEqual(saved,store.snapshot());
+    assert.deepEqual((await open(file)).snapshot(),saved);
+  });
+}
+
+test('migration rejects an invalid legacy entry before writing any sanitized copy',async t=>{
+  const {file,legacyFile,raw}=await migrationFiles(t,{version:1,revision:1,entries:[{...legacyEntry,seq:-1}]});
+  await assert.rejects(createInbox(file,{legacyFile}),/旧文件无效/);
+  assert.equal(await readFile(legacyFile,'utf8'),raw);
+  await assert.rejects(readFile(file),{code:'ENOENT'});
+});
+
 test('stale store instances reload disk revisions instead of resetting newer global/model settings',async()=>{
  const dir=await root();try{const file=join(dir,'state.json'),a=await createStore(file),b=await createStore(file);
  await a.update(0,s=>s.defaultMaxRetries=17);await assert.rejects(b.update(0,s=>s.models['["p","m"]']=73),e=>e.status===409);assert.equal(b.snapshot().defaultMaxRetries,17);

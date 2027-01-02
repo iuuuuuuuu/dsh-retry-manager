@@ -69,6 +69,20 @@ try {
   a=await agent(); await configure(s=>s.sessions[a.id]=0); events=await run(a);assert.equal(counts.get(a.id),1);assert.equal(events.filter(e=>e.type==='llm/retry').length,0); console.log('PASS session zero overrides model rule');
   a=await agent('always-fail'); await configure(s=>s.defaultMaxRetries=3); events=await run(a);assert.equal(counts.get(a.id),4);assert.equal(events.filter(e=>e.type==='llm/retry').length,3);console.log('PASS exhausted budget: exactly initial + 3, no stacked official retries');
   const previousCount=counts.get(a.id);events=await run(a);assert.equal(counts.get(a.id),previousCount+4);assert.equal(events.filter(e=>e.type==='llm/retry').length,3);console.log('PASS a later turn receives a fresh finite retry budget');
+
+  // No plugin view or manual refresh between a second writer and these turns.
+  const other = await createStore(join(dir,'state.json'));
+  await other.update(other.revision(), s => { s.sessions[a.id]=0; });
+  const priorCalls=counts.get(a.id);
+  events=await run(a);
+  assert.equal(counts.get(a.id),priorCalls+1);
+  assert.equal(events.filter(e=>e.type==='llm/retry').length,0);
+  await other.update(other.revision(), s => { s.sessions[a.id]=1; });
+  events=await run(a);
+  assert.equal(counts.get(a.id),priorCalls+3);
+  assert.deepEqual(events.filter(e=>e.type==='llm/retry').map(e=>e.data.retry),[1]);
+  console.log('PASS the next step picks up a second writer disabling and restoring retries without a settings read');
+
   a=await agent('auth'); events=await run(a);assert.equal(counts.get(a.id),1);console.log('PASS permanent authentication failure is not retried');
   a=await agent('cancel'); let off=ctx.on('session/event',(session,event)=>{if(session.id===a.id&&event.type==='llm/retry')a.cancel({kind:'user'},{keepInbox:true})});events=await run(a);off();assert.equal(counts.get(a.id),1);assert.equal(events.filter(e=>e.type==='llm/retry-started').length,0);assert.equal(events.at(-1).data.reason.kind,'aborted');console.log('PASS cancel during backoff stops before another call');
   const one=await agent('always-fail'), two=await agent('always-fail');await configure(s=>{s.sessions[one.id]=1;s.sessions[two.id]=3;});await Promise.all([run(one),run(two)]);assert.equal(counts.get(one.id),2);assert.equal(counts.get(two.id),4);console.log('PASS parallel sessions keep independent budgets');

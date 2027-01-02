@@ -25,6 +25,7 @@ const server=http.createServer(async(req,res)=>{
   const spec=plan.events[Math.min(n-1,plan.events.length-1)];
   if(spec==='gateway-a'||spec==='gateway-b'||spec==='gateway-c'){res.writeHead(502,{'content-type':'application/json'});res.end(JSON.stringify({code:'upstream_unconfirmed',message:spec==='gateway-a'?'connection closed before message completed':spec==='gateway-b'?'peer closed connection without TLS close_notify':'error writing a body to connection'}));return;}
   if(spec==='auth-http'){res.writeHead(401,{'content-type':'application/json'});res.end(JSON.stringify({code:'invalid_api_key',message:'Selected key invalid',api_key:secret,request_id:randomUUID()}));return;}
+  if(spec==='payment'){res.writeHead(402,{'content-type':'application/json'});res.end(JSON.stringify({code:'payment_required',message:'Payment Required: Rate limit exceeded'}));return;}
   if(spec==='retry-after'){res.writeHead(429,{'content-type':'application/json','retry-after':'30'});res.end(JSON.stringify({code:'rate_limit',message:'too many requests'}));return;}
   res.writeHead(200,{'content-type':'text/event-stream'});let seq=0;
   const event=(type,data)=>res.write('event: '+type+'\ndata: '+JSON.stringify({type,sequence_number:seq++,...data})+'\n\n');
@@ -59,7 +60,27 @@ try{
   assert.ok(!routes.has(route.path),'a second active handler must not replace the first');
   routes.set(route.path,route);return()=>routes.delete(route.path);
  }}});
- await mount({name:'rule-test-effects',inject:['tools'],apply(child){child.tools.register({name:'record_error_rule_side_effect',description:'real once-only test side effect',parameters:{type:'object',properties:{marker:{type:'string'}},required:['marker'],additionalProperties:false},output:{schema:{type:'string'},render:(_args,value)=>[{type:'text',text:value}]},execute:async({marker})=>{sideEffects.set(marker,(sideEffects.get(marker)||0)+1);return'done';}});child.on('session/event',(session,event)=>{emitted.push({sessionId:session.id,event});const old=records.get(session.id)??[];old.push(event);records.set(session.id,old);});}});
+ const toolGates=new Map(), toolFailures=new Set();
+ await mount({name:'rule-test-effects',inject:['tools'],apply(child){
+  child.tools.register({name:'record_error_rule_side_effect',description:'real once-only test side effect',
+   parameters:{type:'object',properties:{marker:{type:'string'}},required:['marker'],additionalProperties:false},
+   output:{schema:{type:'string'},render:(_args,value)=>[{type:'text',text:value}]},
+   execute:async({marker},{signal})=>{
+    sideEffects.set(marker,(sideEffects.get(marker)||0)+1);
+    if(toolFailures.has(marker))throw new Error('fixture tool failure');
+    const gate=toolGates.get(marker);
+    if(gate){
+     // A broken cancel waits for agent idle. Let its abort unblock this very tool.
+     signal.throwIfAborted();
+     signal.addEventListener('abort',gate.release.resolve,{once:true});
+     try {gate.entered.resolve(signal);await gate.release.promise;signal.throwIfAborted();}
+     finally {signal.removeEventListener('abort',gate.release.resolve);}
+    }
+    return 'done';
+   }
+  });
+  child.on('session/event',(session,event)=>{emitted.push({sessionId:session.id,event});const old=records.get(session.id)??[];old.push(event);records.set(session.id,old);});
+ }});
  let retryHandle=await mount(plugin,{stateFile});
  async function unmountRetry() {
   const oldRoute=routes.get(retryPath);
@@ -117,6 +138,47 @@ try{
  const stale=(await view()).revision;await configure({op:'default',maxRetries:2});const conflict=await request({op:'error-rule',revision:stale,errorId:custom.id,scope:'model',action:'allow',sessionId:a.agent.id});assert.equal(conflict.status,409);report('stale rule writes conflict instead of overwriting another window');
  await removeRules();await setRule(custom,'model','allow',a.agent.id);let edit;const stop=ctx.on('session/event',(session,event)=>{if(session.id===a.agent.id&&event.type==='llm/retry'&&!edit)edit=setRule(custom,'model','deny',a.agent.id);});events=await run(a,['custom']);stop();await edit;assert.equal(calls.get(a.marker),3);assert.deepEqual(retries(events).map(e=>e.data.retry),[1,2]);events=await run(a,['custom','ok']);assert.equal(calls.get(a.marker),1);report('rule edits during backoff do not reset or replace captured step policy; next step sees them');
  await removeRules();await setRule(custom,'model','allow',a.agent.id);let tool=await agent(['tool','custom','ok']);events=await run(tool,['tool','custom','ok']);assert.equal(kind(events),'completed');assert.equal(calls.get(tool.marker),3);assert.equal(sideEffects.get(tool.marker),1);report('custom-rule recovery never repeats an already executed tool');
+ {
+  const sequence=['custom','tool','ok'];
+  const delayed=await agent(sequence),sessionId=delayed.agent.id;
+  const gate={entered:Promise.withResolvers(),release:Promise.withResolvers()};
+  toolGates.set(delayed.marker,gate);
+  const deadline=Promise.withResolvers();
+  const timer=setTimeout(()=>deadline.reject(new Error('Timed out checking cancellation during the retried tool call')),10000);
+  const bounded=(...operations)=>Promise.race([...operations,deadline.promise]);
+  const finished=run(delayed,sequence);
+  let cancellation;
+  try {
+   const signal=await bounded(gate.entered.promise,finished.then(()=>{throw new Error('Turn ended before the retried tool started');}));
+   const log=records.get(sessionId);
+   const retryId=retries(log)[0]?.data.retryId;
+   assert.ok(retryId,'use the retry id issued before the tool call');
+   assert.deepEqual(log.filter(e=>['llm/retry','llm/retry-started','assistant/message','tool/call','tool/result'].includes(e.type)).map(e=>e.type),
+    ['llm/retry','llm/retry-started','assistant/message','tool/call']);
+   const query='?compact=1&session='+encodeURIComponent(sessionId);
+   const current=await bounded(request(undefined,query));
+   assert.equal(current.status,200);
+   cancellation=request({op:'cancel',sessionId,retryId},query);
+   const stale=await bounded(cancellation);
+   gate.release.resolve();
+   const completed=await bounded(finished);
+   const results=completed.filter(e=>e.type==='tool/result');
+   assert.deepEqual({active:current.value.session.active,status:stale.status,aborted:signal.aborted,turn:kind(completed)},
+    {active:null,status:409,aborted:false,turn:'completed'},'a finished retry must not allow cancellation of its tool');
+   assert.equal(calls.get(delayed.marker),3);
+   assert.equal(retries(completed).length,1);
+   assert.equal(sideEffects.get(delayed.marker),1);
+   assert.equal(results.length,1);
+   assert.ok(!results[0].data.message.isError);
+   assert.deepEqual(results[0].data.message.content,[{type:'text',text:'done'}]);
+   report('successful retry expires before tool execution; stale cancel returns 409 and the tool completes once');
+  } finally {
+   gate.release.resolve();
+   toolGates.delete(delayed.marker);
+   try {await bounded(Promise.all([finished,cancellation]));}
+   finally {clearTimeout(timer);}
+  }
+ }
  const beforePersist=await view();const beforeEntries=beforePersist.groups.reduce((n,g)=>n+g.count,0);
  await unmountRetry();
  retryHandle=await mount(plugin,{stateFile});
@@ -198,5 +260,93 @@ try{
  events=await run(invalid,['invalid-tool','ok']);
  assert.equal(kind(events),'error');assert.equal(calls.get(invalid.marker),1);assert.equal(sideEffects.size,effectsBefore);
  report('invalid tool arguments stay out of the inbox and saved rules without changing provider recovery');
+
+ const billing=await agent(['payment','ok']);
+ events=await run(billing,['payment','ok']);
+ assert.equal(kind(events),'error');
+ assert.equal(calls.get(billing.marker),1);
+ assert.equal(retries(events).length,0);
+ const deniedPayment=await view(billing.agent.id);
+ const payment=deniedPayment.groups.find(g=>g.error.status===402);
+ assert.ok(payment,'the adapter must retain the explicit payment status');
+ assert.equal(payment.requiresConfirmation,true);
+ assert.equal(payment.current.baseRetryable,false);
+ const charge={op:'error-rule',revision:deniedPayment.revision,errorId:payment.id,scope:'session',sessionId:billing.agent.id,action:'allow'};
+ assert.equal((await request(charge)).status,400);
+ assert.equal((await request({...charge,confirmRisk:true})).status,200);
+ events=await run(billing,['payment','ok']);
+ assert.equal(kind(events),'completed');
+ assert.equal(calls.get(billing.marker),2);
+ assert.equal(retries(events).length,1);
+ report('HTTP 402 payment responses cannot inherit rate-limit recovery; a confirmed exception is exact and finite');
+
+ // Normal tool errors can continue too. With an empty queue the Host emits
+ // no claim and a failing pre-step has no header to replace the old one.
+ const continuations=[];
+ for(const failed of [false,true]){
+  const task=await agent(['tool','ok']);
+  if(failed)toolFailures.add(task.marker);
+  const entered=[];
+  const change=ctx.on('agent/pre-step',async({agent,step,modelSelection,messages},next)=>{
+   if(agent===task.agent){
+    entered.push([step,modelSelection.model,messages.length]);
+    if(step===1)agent.model.select({provider:task.provider,model:'m2'});
+    else throw new llm.LlmError('continuation setup failed','INVALID_CONFIG');
+   }
+   return next();
+  });
+  try { events=await run(task,['tool','ok']); }
+  finally { change();toolFailures.delete(task.marker); }
+  assert.equal(kind(events),'error');
+  assert.deepEqual(entered,[[1,'m',1],[2,'m2',0]]);
+  assert.equal(events.filter(e=>e.type==='step/start').length,1);
+  assert.equal(!!events.find(e=>e.type==='tool/result').data.message.isError,failed);
+  assert.equal(task.agent.session.requestHeader().config.model,'m');
+  assert.equal(calls.get(task.marker),1);
+  assert.equal(sideEffects.get(task.marker),1);
+  const live=await view(task.agent.id);
+  const setup=live.groups.find(g=>g.error.code==='INVALID_CONFIG');
+  assert.deepEqual([setup.provider,setup.model,setup.canAllow,setup.latest.step],[task.provider,'m2',false,1]);
+  await syncWithoutWrites(task,await inboxSnapshot());
+  continuations.push(task);
+ }
+ await unmountRetry();
+ retryHandle=await mount(plugin,{stateFile});
+ const cold=await inboxSnapshot();
+ for (const task of continuations) {
+  await syncWithoutWrites(task,cold);
+  assert.equal(sideEffects.get(task.marker),1);
+ }
+ report('replay after plugin restart keeps the actual continuation model after successful and failed tools');
+
+ // A corrupt history must not disable recovery or be silently replaced on startup.
+ const knownGood=await readFile(inboxFile,'utf8');
+ const savedSettings=(await request()).value;
+ await unmountRetry();
+ await writeFile(inboxFile,'{broken');
+ retryHandle=await mount(plugin,{stateFile});
+ assert.deepEqual((await request()).value,savedSettings);
+ const badHistory=await request(undefined,'?errors=1&compact=1');
+ assert.equal(badHistory.status,500);
+ assert.match(badHistory.value.error,/错误收件箱.*读取失败/);
+ const stillRetries=await agent(['transport','ok']);
+ const before=emitted.length;
+ stillRetries.agent.followup(llm.createUserMessage({content:[{type:'text',text:stillRetries.marker}],source:{kind:'user'}}));
+ await stillRetries.agent.whenIdle();
+ const log=emitted.slice(before).filter(e=>e.sessionId===stillRetries.agent.id).map(e=>e.event);
+ assert.equal(kind(log),'completed');
+ assert.equal(retries(log).length,1);
+ assert.equal(calls.get(stillRetries.marker),2);
+ assert.equal((await request(undefined,'?errors=1')).status,500);
+ assert.equal(await readFile(inboxFile,'utf8'),'{broken');
+ await writeFile(inboxFile,knownGood);
+ const recovered=await request(undefined,'?errors=1');
+ assert.equal(recovered.status,200);
+ assert.equal(recovered.value.inboxRevision,JSON.parse(knownGood).revision);
+ assert.match(recovered.value.collectionError,/写入失败/);
+ await unmountRetry();
+ retryHandle=await mount(plugin,{stateFile});
+ assert.equal((await view()).inboxRevision,recovered.value.inboxRevision);
+ report('corrupt history at startup cannot block the executor, zero out the inbox or hide a lost write after repair');
  assert.equal(process.exitCode,undefined);console.log('ALL REAL ERROR RULE CHECKS PASSED '+passes.length);
 }catch(error){console.error(error);process.exitCode=1;}finally{for(const h of handles)await h.dispose();for(const f of fibers.reverse())await f.dispose();for(const socket of sockets)socket.destroy();await new Promise(r=>server.close(r));await rm(dir,{recursive:true,force:true});process.argv[1]=previousArg;if(oldKey===undefined)delete process.env.DSH_ERROR_RULE_FIXTURE_KEY;else process.env.DSH_ERROR_RULE_FIXTURE_KEY=oldKey;}

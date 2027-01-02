@@ -20,6 +20,7 @@ const now = Date.now();
 const interruption = {code:'SERVER', status:502, message:'502 interruption'};
 const error = errorSignature(interruption);
 const key = errorFamilyKey('p', 'm', error);
+const decision = {ruleId:null, action:'keep', source:'original', baseRetryable:true, retryable:true, canOverride:true, maxRetries:3};
 function attempt(seq) {
   return {id:'s:'+seq, groupId:groupId('p','m',error.fingerprint), sessionId:'s', provider:'p', model:'m',
     turn:1, step:1, seq, time:now+seq, error, boundary:true, outcome:'observed'};
@@ -33,7 +34,6 @@ test('batch commits once, preserves outcomes and ignored samples, and is idempot
     await inbox.record(attempt(0));
     await inbox.setIgnored(0, key, attempt(0));
   }
-  const decision = {ruleId:null, action:'keep', source:'original', baseRetryable:true, retryable:true, canOverride:true, maxRetries:3};
   const entries = Array.from({length:20}, (_,i) => attempt(i+1)).flatMap(entry => [
     entry, {...entry, outcome:'scheduled', decision}, {...entry, outcome:'retrying'},
     {...entry, outcome:'terminal'}, {...entry, boundary:false}
@@ -64,7 +64,6 @@ test('batch commits once, preserves outcomes and ignored samples, and is idempot
 
 test('replaying an evicted ignored sample preserves its decision without reviving old history', async t => {
   const inbox = await createInbox(await fixture(t));
-  const decision = {ruleId:null, action:'keep', source:'original', baseRetryable:true, retryable:true, canOverride:true, maxRetries:3};
   const sample = {...attempt(0), outcome:'retrying', decision};
   await inbox.record(sample);
   await inbox.setIgnored(0, key, sample);
@@ -126,13 +125,119 @@ async function captureFixture(t, events = []) {
     draft.errorRules = scope ? [{id:randomUUID(), scope, action, target:ruleTarget(scope,'s','p','m'),
       error, confirmedRisk:false, createdAt:now, updatedAt:now}] : [];
   });
-  function recover() {
-    const decision = decideFailure(store.snapshot().errorRules, error, 's','p','m', interruption,
+  function recover(active = session) {
+    const result = decideFailure(store.snapshot().errorRules, error, active.id,'p','m', interruption,
       {retryableCodes:['SERVER'], maxRetries:3});
-    collector.recover({agent:{session}, turn:1, step:1, reason:{kind:'error', failure:interruption}}, decision);
+    collector.recover({agent:{session:active}, turn:1, step:1, reason:{kind:'error', failure:interruption}}, result);
   }
   return {file, inbox, collector, session, configure, recover};
 }
+
+test('live collector coalesces interleaved stages at capacity and replay leaves the ignored summary intact', async t => {
+  const {file, inbox, collector, session, recover} = await captureFixture(t);
+  await inbox.recordMany(Array.from({length:MAX_ERROR_EVENTS}, (_,i) => attempt(i)));
+  await inbox.setIgnored(0, key, attempt(0));
+  const before = inbox.revision();
+  const sessions = Array.from({length:8}, (_,i) => ({...session, id:'live-'+i}));
+  function burst() {
+    sessions.forEach((s,i) => collector.observe(s, frame(MAX_ERROR_EVENTS+i, 'assistant/attempt')));
+    for (const s of sessions) recover(s);
+    sessions.forEach((s,i) => collector.observe(s, frame(MAX_ERROR_EVENTS+i+1, 'llm/retry')));
+    sessions.forEach((s,i) => collector.observe(s, frame(MAX_ERROR_EVENTS+i+2, 'llm/retry-started')));
+  }
+  burst();
+  await collector.drain();
+  const saved = JSON.parse(await readFile(file,'utf8'));
+  const expected = sessions.map(({id},i) => {
+    const seq = MAX_ERROR_EVENTS+i;
+    return {...attempt(seq), id:id+':'+seq, sessionId:id, outcome:'retrying', decision};
+  }).reverse();
+  assert.equal(saved.entries.length, MAX_ERROR_EVENTS);
+  assert.deepEqual(saved.entries.slice(0,sessions.length), expected);
+  assert.equal(saved.entries.at(-1).seq, sessions.length);
+  assert.equal(saved.visibilityRevision, 1);
+  assert.deepEqual(saved.ignored[0].sample, expected[0]);
+  burst();
+  await collector.drain();
+  assert.equal(collector.status(), null);
+  assert.deepEqual(inbox.snapshot(), saved);
+  assert.deepEqual(JSON.parse(await readFile(file,'utf8')), saved);
+  t.diagnostic('32 live observations, 8 attempts at capacity: disk commits = '+(saved.revision-before));
+  assert.equal(saved.revision-before, 1);
+});
+
+test('prune, refresh, history, visibility and drain each seal the preceding live writes', async t => {
+  const file = await fixture(t), inbox = await createInbox(file);
+  const seen = [];
+  const checkpoint = task => task.then(() => {
+    const {revision, entries, ignored} = inbox.snapshot();
+    seen.push([revision, entries[0]?.seq, ignored[0]?.sample.seq]);
+  });
+  const results = await Promise.allSettled([
+    inbox.record(attempt(1)), checkpoint(inbox.prune()),
+    inbox.record(attempt(2)), checkpoint(inbox.refresh()),
+    inbox.record(attempt(3)), checkpoint(inbox.recordMany([attempt(4)])),
+    inbox.record(attempt(5)), checkpoint(inbox.setIgnored(0, key, attempt(0))),
+    inbox.record(attempt(6)), checkpoint(inbox.recordMany([])),
+    inbox.record(attempt(7)), checkpoint(inbox.drain()),
+    inbox.record(attempt(8))
+  ]);
+  assert.deepEqual(results.filter(r => r.status === 'rejected'), []);
+  assert.deepEqual(seen, [[1,1,undefined], [2,2,undefined], [4,4,undefined], [6,5,5], [7,6,6], [8,7,7]]);
+  const saved = JSON.parse(await readFile(file,'utf8'));
+  assert.deepEqual(saved.entries.map(e => e.seq), [8,7,6,5,4,3,2,1]);
+  assert.deepEqual(saved.ignored[0].sample, attempt(8));
+});
+
+test('drain includes a later live batch while the first is being committed', async t => {
+  const file = await fixture(t), inbox = await createInbox(file);
+  const writes = Array.from({length:129}, (_,i) => inbox.record(attempt(i)));
+  await Promise.resolve(); // Dispatch the first batch while the tail is still queued.
+  const latest = {...attempt(129), outcome:'terminal', decision};
+  writes.push(inbox.record(latest), inbox.record({...attempt(129), boundary:false}));
+  await inbox.drain();
+  const drained = inbox.snapshot();
+  await Promise.all(writes);
+  assert.deepEqual(drained.entries.map(e => e.seq), Array.from({length:130}, (_,i) => 129-i));
+  assert.deepEqual(drained.entries[0], latest);
+  assert.deepEqual(JSON.parse(await readFile(file,'utf8')), drained);
+  t.diagnostic('130 live attempts spanning queued batches: disk commits = '+drained.revision);
+  assert.ok(drained.revision <= 3, 'the tail should still accept adjacent observations');
+});
+
+test('a bad live observation rejects independently, reaches the collector and does not block later writes', async t => {
+  const {file, inbox, collector, session} = await captureFixture(t);
+  // The last input would hide a bad seq on the same ID if only the merged result were validated.
+  const results = await Promise.allSettled([
+    inbox.record(attempt(1)), inbox.record({...attempt(3), seq:-1}), inbox.record(attempt(3))
+  ]);
+  assert.deepEqual(results.map(r => r.status), ['fulfilled','rejected','fulfilled']);
+  assert.equal(results[1].reason.name, 'ZodError');
+  for (const seq of [4,-1,5]) collector.observe(session, frame(seq, 'assistant/attempt'));
+  await collector.drain();
+  assert.match(collector.status(), /错误收件箱写入失败/);
+  collector.observe(session, frame(6, 'assistant/attempt'));
+  await collector.drain();
+  const saved = JSON.parse(await readFile(file,'utf8'));
+  assert.deepEqual(saved.entries.map(e => e.seq), [6,5,4,3,1]);
+});
+
+test('a storage failure rejects every live caller without resetting the file or poisoning the queue', async t => {
+  const file = await fixture(t), inbox = await createInbox(file);
+  await inbox.record(attempt(1));
+  const original = await readFile(file,'utf8');
+  await writeFile(file,'broken');
+  const results = await Promise.allSettled([inbox.record(attempt(2)), inbox.record(attempt(3))]);
+  await inbox.drain();
+  for (const result of results) {
+    assert.equal(result.status, 'rejected');
+    assert.match(result.reason.message, /读取失败/);
+  }
+  assert.equal(await readFile(file,'utf8'), 'broken');
+  await writeFile(file, original);
+  await inbox.record(attempt(4));
+  assert.deepEqual(JSON.parse(await readFile(file,'utf8')).entries.map(e => e.seq), [4,1]);
+});
 
 test('a skipped attempt owns its follow-ups even after revocation, without altering earlier samples', async t => {
   const {file, inbox, collector, session, configure, recover} = await captureFixture(t);

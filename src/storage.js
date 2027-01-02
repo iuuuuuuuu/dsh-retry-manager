@@ -1,6 +1,7 @@
-import {readFile,mkdir,stat} from 'node:fs/promises';
+import {readFile,mkdir,stat,lstat} from 'node:fs/promises';
 import {dirname,join,resolve} from 'node:path';
 import {homedir} from 'node:os';
+import {isDeepStrictEqual} from 'node:util';
 import lockfile from 'proper-lockfile';
 import writeFileAtomic from 'write-file-atomic';
 
@@ -51,17 +52,33 @@ export function createFileReader(file, schema, label, empty) {
     return value;
   };
 }
-export async function initializeStore(file,legacyFile,schema,label,empty) {
+export async function initializeStore(file,legacyFile,schema,label,empty,requireLegacy=false) {
+  // An inaccessible migration receipt gives us no authorized legacy path.
+  // Validate only a pre-existing target, without creating even its directory.
+  if (requireLegacy && !legacyFile) return readStoreFile(file,schema,label,empty,false);
   return withStorageLock(file,async()=>{
     const current=await readStoreFile(file,schema,label,empty,true);
     if(current.persisted||!legacyFile||resolve(file)===resolve(legacyFile))return current;
     let raw;
-    try {raw=await readFile(legacyFile,'utf8');}
-    catch(error){if(error.code==='ENOENT')return current;throw new Error(label+'迁移读取失败；原文件未改变',{cause:error});}
-    let parsed;
-    try {parsed=schema.parse(JSON.parse(raw));}
-    catch(error){throw new Error(label+'读取失败；旧文件无效，未覆盖目标配置',{cause:error});}
-    await writeFileAtomic(file,raw,{mode:0o600});
+    try {
+      if (requireLegacy && !(await lstat(legacyFile)).isFile()) throw new Error('旧文件类型已改变');
+      raw=await readFile(legacyFile,'utf8');
+    } catch(error) {
+      if(error.code==='ENOENT' && !requireLegacy)return current;
+      throw new Error(label+'迁移读取失败；请恢复原文件后重试',{cause:error});
+    }
+    let original, parsed;
+    try {
+      original = JSON.parse(raw);
+      parsed = schema.parse(original);
+    } catch (error) {
+      throw new Error(label+'读取失败；旧文件无效，未覆盖目标配置', {cause:error});
+    }
+    // Missing top-level defaults should not change the original formatting.
+    // If validation redacted an existing value, never copy its raw bytes.
+    const changed = Object.keys(original).some(key => !isDeepStrictEqual(original[key], parsed[key]));
+    const contents = changed ? JSON.stringify(parsed, null, 2)+'\n' : raw;
+    await writeFileAtomic(file, contents, {mode:0o600});
     return {state:parsed,persisted:true};
   });
 }

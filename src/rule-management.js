@@ -3,6 +3,8 @@ import { NEVER_OVERRIDE, needsRiskConfirmation, ruleTarget, ruleSignature } from
 
 function fail(message, status=400) { throw Object.assign(new Error(message), {status}); }
 const key = (scope, target) => JSON.stringify([scope, target]);
+// Legacy allows predate the marker. Reuse this evidence only on the original rule.
+const savedRequest = rule => rule?.requestBoundary ?? (rule?.action === 'allow');
 
 // Keep rules independently addressable after retention expires. Reconstruct
 // narrower targets only from the matching records visible in this window.
@@ -31,9 +33,8 @@ export function describeRules(rules, inbox, sessionId) {
       const previous = targets.get(id);
       targets.set(id, {scope,target,canAllow:!protectedCode && !!(boundary || previous?.canAllow)});
     }
-    const proof = rule.requestBoundary ?? (rule.action === 'allow');
-    add(rule.scope,rule.target,proof);
-    add('global','*',proof);
+    add(rule.scope,rule.target,savedRequest(rule));
+    if (rule.scope !== 'global') add('global','*',false);
     const history = [];
     let count = 0;
     for (const {entry,modelTarget,summary} of bySignature.get(rule.error.fingerprint) ?? []) {
@@ -53,6 +54,11 @@ export function describeRules(rules, inbox, sessionId) {
       requiresConfirmation:needsRiskConfirmation(rule.error), count, history};
   }
   return result;
+}
+
+function destinationFor(rule, inbox, displaySession, {scope,target}=rule) {
+  const {targets} = describeRules([rule],inbox,displaySession)[rule.id];
+  return targets.find(t=>t.scope===scope && t.target===target);
 }
 
 function validateAction(input, error, boundary) {
@@ -103,7 +109,14 @@ export function saveObservedRule(rules, input, group, {samples,requests}) {
   const normalized = ruleSignature(group.error);
   const existing = rules.find(r => sameRule(r,input.scope,target,group.error))
     ?? rules.find(r => sameRule(r,input.scope,target,normalized));
-  save(rules,existing,input,target,existing?.error ?? normalized,boundary);
+  if (!existing && input.scope === 'model' && (!group.provider || !group.model)) {
+    fail('该错误缺少提供商或模型，不能新建模型规则，请选择会话或全局范围');
+  }
+  // Only a saved rule can use evidence beyond this exact group. The samples
+  // already respect the display session; summaries count equally for eligibility.
+  const proof = boundary || savedRequest(existing)
+    || !!(existing && destinationFor(existing,{entries:samples,ignored:[]}).canAllow);
+  save(rules,existing,input,target,existing?.error ?? normalized,proof);
 }
 
 export function findVisibleRule(rules, id, displaySession) {
@@ -116,8 +129,7 @@ export function findVisibleRule(rules, id, displaySession) {
 
 export function editSavedRule(rules, input, inbox, displaySession) {
   const previous = findVisibleRule(rules,input.ruleId,displaySession);
-  const {targets} = describeRules([previous],inbox,displaySession)[previous.id];
-  const destination = targets.find(t=>t.scope===input.scope && t.target===input.target);
+  const destination = destinationFor(previous,inbox,displaySession,input);
   if (!destination) fail('没有对应的错误记录，不能切换到该范围，请刷新');
   if (rules.some(r => (input.copy || r!==previous) && sameRule(r,input.scope,input.target,previous.error))) {
     fail('目标范围已有这条错误规则，请直接修改该规则',409);

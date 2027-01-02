@@ -1,12 +1,19 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { normalizeRetryFailure } from './policy.js';
+import { BLOCKED_CODES, normalizeRetryFailure } from './policy.js';
 
 export const NEVER_OVERRIDE = new Set(['ABORTED', 'CONTEXT_WINDOW_EXCEEDED', 'IMAGE_OFFLOAD_REQUIRED']);
+const RESTRICTED_HTTP_STATUSES = new Set([401, 402, 403]);
 const restricted = /auth|credential|unauthori[sz]ed|forbidden|api.?key|quota|billing|balance|余额|配额|密钥|认证|权限/i;
-export function needsRiskConfirmation(error) {
+// Keep the original storage contract: newly restricted failures may already have
+// an unconfirmed allow. Loading that rule must not invalidate the entire file.
+function storedRuleNeedsConfirmation(error) {
   return error.status === 401 || error.status === 403 || restricted.test(error.code + ' ' + error.message)
     || ['INVALID_REQUEST', 'MALFORMED_RESPONSE', 'UNKNOWN_MODEL', 'UNKNOWN_PROVIDER', 'MISSING_CREDENTIAL'].includes(error.code);
+}
+export function needsRiskConfirmation(error) {
+  return RESTRICTED_HTTP_STATUSES.has(error.status) || (BLOCKED_CODES.has(error.code) && !NEVER_OVERRIDE.has(error.code))
+    || storedRuleNeedsConfirmation(error);
 }
 // DSH can echo tool arguments in the parser diagnostic itself, even without a Received arguments suffix.
 export function redactToolArguments(error) {
@@ -25,7 +32,7 @@ export const errorRuleSchema = z.object({
   requestBoundary: z.boolean().optional(),
   confirmedRisk: z.boolean(), createdAt: z.number().int().nonnegative(), updatedAt: z.number().int().nonnegative()
 }).strict().refine(rule => (!NEVER_OVERRIDE.has(rule.error.code) || rule.action==='keep')
-  && (rule.action!=='allow' || (rule.requestBoundary!==false && (!(needsRiskConfirmation(rule.error) || rule.scope==='global') || rule.confirmedRisk))), '风险错误需明确确认；取消和专属恢复错误不可强制重试');
+  && (rule.action!=='allow' || (rule.requestBoundary!==false && (!(storedRuleNeedsConfirmation(rule.error) || rule.scope==='global') || rule.confirmedRisk))), '风险错误需明确确认；取消和专属恢复错误不可强制重试');
 export function ruleTarget(scope, sessionId, provider, model) {
   return scope === 'global' ? '*' : scope === 'session' ? sessionId : JSON.stringify([provider, model]);
 }
@@ -55,18 +62,27 @@ export function matchedRule(rules, error, sessionId, provider, model) {
     if (template) return template;
   }
 }
+function activeAllow(rule) {
+  return rule.action === 'allow' && (rule.confirmedRisk || !needsRiskConfirmation(rule.error));
+}
 export function decideFailure(rules, error, sessionId, provider, model, failure, basePolicy, hasProviderPolicy = true) {
   const rule = matchedRule(rules, error, sessionId, provider, model);
   const normal = normalizeRetryFailure(failure);
-  const hardStop = NEVER_OVERRIDE.has(failure.code);
-  const baseRetryable = !hardStop && hasProviderPolicy && basePolicy.retryableCodes.includes(normal.code);
-  const retryable = !hardStop && hasProviderPolicy && (rule?.action === 'allow' || rule?.action !== 'deny' && baseRetryable);
-  return {ruleId: rule?.id ?? null, action: rule?.action ?? 'keep', source: rule?.scope ?? 'original',
-    baseRetryable, retryable, canOverride: !hardStop && hasProviderPolicy, maxRetries: basePolicy.maxRetries,
-    failure: rule?.action === 'allow' ? failure : normal};
+  const canOverride = !NEVER_OVERRIDE.has(failure.code) && hasProviderPolicy;
+  // An adapter can report RATE_LIMIT for an HTTP 402. Trust the signature's
+  // status, not a scan of the body or the status of a stored rule alone.
+  const restrictedStatus = RESTRICTED_HTTP_STATUSES.has(error.status);
+  const baseRetryable = canOverride && !restrictedStatus && basePolicy.retryableCodes.includes(normal.code);
+  const action = rule?.action ?? 'keep';
+  // A pending allow still shadows broader rules, but cannot authorize a retry.
+  const retryable = action === 'keep' ? baseRetryable
+    : canOverride && activeAllow(rule) && (!restrictedStatus || rule.confirmedRisk);
+  return {ruleId: rule?.id ?? null, action, source: rule?.scope ?? 'original',
+    baseRetryable, retryable, canOverride, maxRetries: basePolicy.maxRetries,
+    failure: action === 'allow' ? failure : normal};
 }
 export function executionPolicy(policy, rules) {
   // One stable key for the entire failed step, including failures with DIFFERENT codes.
-  const codes = [...new Set([...policy.retryableCodes, ...(rules ?? []).filter(rule => rule.action === 'allow').map(rule => rule.error.code)])];
+  const codes = [...new Set([...policy.retryableCodes, ...(rules ?? []).filter(activeAllow).map(rule => rule.error.code)])];
   return Object.freeze({...policy, retryableCodes: Object.freeze(codes)});
 }

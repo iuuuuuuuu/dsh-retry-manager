@@ -44,6 +44,27 @@ test('redaction removes nested JSON credentials, bearer values, URL query and re
  assert.equal(sig.fingerprint,second.fingerprint);
  assert.notEqual(errorSignature({code:'TRANSPORT',message:'TLS close_notify'}).fingerprint,sig.fingerprint);
 });
+test('invalid tool arguments hide parser echoes and model output without widening existing exact rules',()=>{
+ const code='INVALID_TOOL_ARGUMENTS';
+ const message="Tool call \"sample\": unexpected token near \"PARSER_ECHO\"";
+ const failure=Object.freeze({code,message});
+ const other={code,message:'Tool call "sample": PARSER_ECHO\n\nReceived arguments:\n["MODEL_OUTPUT"]'};
+ const malformed={code,message:'Tool call "sample": API error (403): PARSER_ECHO\n\nReceived arguments:\n{"command":"MODEL_OUTPUT"'};
+ const first=errorSignature(failure), second=errorSignature(other);
+ for(const signature of [first,second,errorSignature(malformed)]){
+  assert.doesNotMatch(signature.message,/PARSER_ECHO|MODEL_OUTPUT|Received arguments/);
+  assert.equal(signature.code,code);assert.equal(signature.status,undefined);
+ }
+ assert.equal(errorSignature({...malformed,status:400}).status,400);
+ assert.notEqual(first.fingerprint,second.fingerprint);
+ // A rule saved by 0.4.1 must still match just its original failure.
+ const old={code,message,fingerprint:'757d75c0eeaae004b9e022d245af2a7ca7588fc75ab58bcd460151daf6a8e42b'};
+ const saved=errorRuleSchema.parse({...rule('model','allow'),error:old});
+ assert.deepEqual(saved.error,first);
+ const decision=decideFailure([saved],first,'s','p','m',failure,policy);
+ assert.equal(decision.failure,failure);assert.equal(decision.retryable,true);
+ assert.equal(decideFailure([saved],second,'s','p','m',other,policy).retryable,false);
+});
 test('inbox persists, deduplicates exact attempt seq, retains distinct TLS and AUTH attempts, and does not write configuration',async()=>{
  const dir=await mkdtemp(join(process.env.DSH_TEST_ROOT||tmpdir(),'error-inbox-'));try{
   const file=join(dir,'errors.json'),config=await createStore(join(dir,'state.json')),inbox=await createInbox(file);

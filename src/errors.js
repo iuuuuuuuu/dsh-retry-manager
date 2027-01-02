@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import writeFileAtomic from 'write-file-atomic';
 import redact from 'fast-redact';
 import { z } from 'zod';
-import { errorSignatureSchema, matchedRule } from './rules.js';
+import { errorSignatureSchema, matchedRule, redactToolArguments } from './rules.js';
 import {initializeStore,createFileReader,withStorageLock} from './storage.js';
 
 export const MAX_ERROR_EVENTS = 1000;
@@ -38,10 +38,12 @@ export function errorSignature(failure) {
     .replace(/\s+/g, ' ').trim() || '未提供错误信息';
   const code = scrubText(failure.code ?? 'UNKNOWN').slice(0, 160) || 'UNKNOWN';
   const statusMatch = /^\s*([45]\d\d)\b/.exec(normalized) ?? /^[^\n]{0,180}\bAPI error \(([45]\d\d)\):/.exec(normalized);
-  const status = Number.isInteger(failure.status) && failure.status >= 100 && failure.status <= 599 ? failure.status
-    : Number(statusMatch?.[1]) || undefined;
-  const fingerprint = createHash('sha256').update(JSON.stringify([code, status ?? null, normalized])).digest('hex');
-  return {fingerprint, code, ...status === undefined ? {} : {status}, message: normalized.slice(0, 4096)};
+  const reported = Number.isInteger(failure.status) && failure.status >= 100 && failure.status <= 599 ? failure.status : undefined;
+  // Keep existing exact rules working, but never present status-like text in tool arguments as an HTTP failure.
+  const identityStatus = reported ?? (Number(statusMatch?.[1]) || undefined);
+  const fingerprint = createHash('sha256').update(JSON.stringify([code, identityStatus ?? null, normalized])).digest('hex');
+  const status = code === 'INVALID_TOOL_ARGUMENTS' ? reported : identityStatus;
+  return redactToolArguments({fingerprint, code, ...status === undefined ? {} : {status}, message: normalized.slice(0, 4096)});
 }
 export const groupId = (provider, model, fingerprint) => createHash('sha256').update(JSON.stringify([provider, model, fingerprint])).digest('hex');
 const decisionSchema = z.object({ruleId: z.string().nullable(), action: z.enum(['keep', 'allow', 'deny']), source: z.enum(['original', 'session', 'model', 'global']),

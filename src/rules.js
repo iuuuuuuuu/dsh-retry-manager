@@ -8,10 +8,15 @@ export function needsRiskConfirmation(error) {
   return error.status === 401 || error.status === 403 || restricted.test(error.code + ' ' + error.message)
     || ['INVALID_REQUEST', 'MALFORMED_RESPONSE', 'UNKNOWN_MODEL', 'UNKNOWN_PROVIDER', 'MISSING_CREDENTIAL'].includes(error.code);
 }
+// DSH can echo tool arguments in the parser diagnostic itself, even without a Received arguments suffix.
+export function redactToolArguments(error) {
+  if (error.code !== 'INVALID_TOOL_ARGUMENTS') return error;
+  return {...error, message: `模型返回的工具参数无效，已省略原文（特征 ${error.fingerprint.slice(0, 8)}）`};
+}
 export const errorSignatureSchema = z.object({
   fingerprint: z.string().regex(/^[a-f0-9]{64}$/), code: z.string().min(1).max(160),
   status: z.number().int().min(100).max(599).optional(), message: z.string().min(1).max(4096)
-}).strict();
+}).strict().transform(redactToolArguments);
 export const errorRuleSchema = z.object({
   id: z.string().uuid(), scope: z.enum(['session', 'model', 'global']), target: z.string().max(600),
   action: z.enum(['keep', 'allow', 'deny']), error: errorSignatureSchema,

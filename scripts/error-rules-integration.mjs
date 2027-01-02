@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import * as plugin from '../lib/index.js';
+import {attemptFailure} from '../lib/observations.js';
 
 const pi = await load('dsh-llm-pi-ai');
 const dir=await mkdtemp(join(process.env.DSH_TEST_ROOT||tmpdir(),'retry-rules-'));
@@ -14,6 +15,7 @@ const { ctx, fibers, mount, start } = createTestHost();
 const handles=[],plans=new Map(),calls=new Map(),sideEffects=new Map(),records=new Map(),passes=[];
 const previousArg=process.argv[1],oldKey=process.env.DSH_ERROR_RULE_FIXTURE_KEY;
 process.argv[1]=requireDsh.resolve('@deepseek-ai/dsh/lib/bin.js');process.env.DSH_ERROR_RULE_FIXTURE_KEY='fixture-not-a-real-key';
+const invalidArgument='fixture-tool-arguments-not-for-storage';
 const secret='private-fixture-credential';
 const server=http.createServer(async(req,res)=>{
  try {
@@ -27,11 +29,13 @@ const server=http.createServer(async(req,res)=>{
   res.writeHead(200,{'content-type':'text/event-stream'});let seq=0;
   const event=(type,data)=>res.write('event: '+type+'\ndata: '+JSON.stringify({type,sequence_number:seq++,...data})+'\n\n');
   event('response.created',{response:{id:marker+'-'+n,object:'response',status:'in_progress',output:[]}});
-  if(spec==='ok'||spec==='tool'){
-   const item=spec==='tool'?{id:'tool-'+marker,type:'function_call',call_id:'call-'+marker,name:'record_error_rule_side_effect',arguments:JSON.stringify({marker}),status:'completed'}
+  const isTool=spec==='tool'||spec==='invalid-tool';
+  if(spec==='ok'||isTool){
+   const item=isTool?{id:'tool-'+marker,type:'function_call',call_id:'call-'+marker,name:'record_error_rule_side_effect',
+    arguments:JSON.stringify(spec==='invalid-tool'?[invalidArgument]:{marker}),status:'completed'}
     :{id:'message-'+marker,type:'message',role:'assistant',status:'completed',content:[{type:'output_text',text:'OK '+marker,annotations:[]}]};
-   event('response.output_item.added',{output_index:0,item:{...item,status:'in_progress',...spec==='tool'?{arguments:''}:{content:[]}}});
-   if(spec==='tool')event('response.function_call_arguments.delta',{output_index:0,item_id:item.id,delta:item.arguments});
+   event('response.output_item.added',{output_index:0,item:{...item,status:'in_progress',...isTool?{arguments:''}:{content:[]}}});
+   if(isTool)event('response.function_call_arguments.delta',{output_index:0,item_id:item.id,delta:item.arguments});
    else event('response.output_text.delta',{output_index:0,item_id:item.id,content_index:0,delta:item.content[0].text});
    event('response.output_item.done',{output_index:0,item});
    event('response.completed',{response:{id:marker+'-'+n,object:'response',status:'completed',output:[item],usage:{input_tokens:1,output_tokens:1,total_tokens:2}}});
@@ -177,5 +181,22 @@ try{
  await setRule(summary.variants[0],'model','keep',displayTest.agent.id);assert.equal((await view(displayTest.agent.id)).views.ignored.find(f=>f.error.status===502).variants[0].current.action,'keep');assert.ok((await view(displayTest.agent.id)).views.configured.some(f=>f.variants.some(g=>g.id===summary.variants[0].id)));
  const finalRestore=await request({op:'restore-error',revision:(await view()).visibilityRevision,familyKey:summary.familyKey});assert.equal(finalRestore.status,200);assert.equal((await view()).views.ignored.length,0);assert.equal(calls.get(displayTest.marker),2);
  report('ignored summaries remain findable and configurable after record expiry and plugin restart, without rerunning a turn');
+
+ const invalid=await agent(['invalid-tool','ok']);const effectsBefore=sideEffects.size;
+ events=await run(invalid,['invalid-tool','ok']);
+ const failure=events.map(attemptFailure).find(error=>error?.code==='INVALID_TOOL_ARGUMENTS');
+ assert.ok(failure,'the official adapter must report invalid tool arguments');
+ assert.ok(failure.message.includes(invalidArgument),'the original failure must contain the echoed fixture');
+ assert.equal(kind(events),'completed');assert.equal(calls.get(invalid.marker),2);assert.equal(retries(events).length,1);
+ assert.equal(sideEffects.size,effectsBefore);
+ const invalidView=await view(invalid.agent.id);
+ const invalidGroup=invalidView.groups.find(group=>group.error.code==='INVALID_TOOL_ARGUMENTS');
+ assert.ok(invalidGroup);assert.ok(!JSON.stringify(invalidView).includes(invalidArgument));
+ assert.ok(!(await readFile(inboxFile,'utf8')).includes(invalidArgument));
+ await setRule(invalidGroup,'model','deny',invalid.agent.id);
+ assert.ok(!(await readFile(stateFile,'utf8')).includes(invalidArgument));
+ events=await run(invalid,['invalid-tool','ok']);
+ assert.equal(kind(events),'error');assert.equal(calls.get(invalid.marker),1);assert.equal(sideEffects.size,effectsBefore);
+ report('invalid tool arguments stay out of the inbox and saved rules without changing provider recovery');
  assert.equal(process.exitCode,undefined);console.log('ALL REAL ERROR RULE CHECKS PASSED '+passes.length);
 }catch(error){console.error(error);process.exitCode=1;}finally{for(const h of handles)await h.dispose();for(const f of fibers.reverse())await f.dispose();for(const socket of sockets)socket.destroy();await new Promise(r=>server.close(r));await rm(dir,{recursive:true,force:true});process.argv[1]=previousArg;if(oldKey===undefined)delete process.env.DSH_ERROR_RULE_FIXTURE_KEY;else process.env.DSH_ERROR_RULE_FIXTURE_KEY=oldKey;}
